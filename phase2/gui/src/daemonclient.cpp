@@ -13,6 +13,25 @@ DaemonClient::DaemonClient(const QString &socketPath)
 {
 }
 
+bool DaemonClient::canConnect() const
+{
+    const QByteArray pathBytes = QFile::encodeName(m_socketPath);
+    struct sockaddr_un address;
+    std::memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    if (pathBytes.size() >= static_cast<int>(sizeof(address.sun_path))) {
+        return false;
+    }
+    std::memcpy(address.sun_path, pathBytes.constData(), static_cast<size_t>(pathBytes.size()));
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    const int result = ::connect(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
+    ::close(fd);
+    return result == 0;
+}
+
 QByteArray DaemonClient::hexEncode(const QByteArray &bytes)
 {
     static const char digits[] = "0123456789abcdef";

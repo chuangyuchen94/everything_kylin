@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QSystemTrayIcon>
 #include <QVector>
@@ -11,20 +12,37 @@ class QLabel;
 class QLineEdit;
 class QStandardItemModel;
 class QTableView;
+class QThread;
 class QTimer;
 class QToolButton;
 class Hotkey;
+class QueryWorker;
+
+struct GuiStartup {
+    QString daemonPath;
+    QString daemonConfig;
+    bool autoLaunchDaemon = true;
+};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    explicit MainWindow(DaemonClient *client, bool enableHotkey, QWidget *parent = nullptr);
+    explicit MainWindow(DaemonClient *client,
+                        bool enableHotkey,
+                        const GuiStartup &startup = GuiStartup(),
+                        QWidget *parent = nullptr);
     ~MainWindow() override;
 
     void setQueryAndRun(const QString &pattern);
+    void setQueryAsync(const QString &pattern);
+    bool queryIdle() const { return !m_pending && !m_queryInFlight; }
     int resultCount() const { return m_results.size(); }
     QString firstResultPath() const;
     bool trayAvailable() const { return m_trayAvailable; }
+    bool daemonReady() const;
+
+signals:
+    void queryRequested(quint64 sequence, const QString &query, int limit);
 
 public slots:
     void showFromHotkey();
@@ -34,6 +52,10 @@ protected:
 
 private slots:
     void runQuery();
+    void requestQuery();
+    void dispatchPending();
+    void onQueryFinished(quint64 sequence, QVector<SearchResult> results, qint64 elapsedMs, QString error);
+    void pollDaemonStart();
     void onDoubleClicked(const QModelIndex &index);
     void onContextMenu(const QPoint &position);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
@@ -49,6 +71,7 @@ private:
     void buildMenus();
     void setupTray();
     void populate();
+    void ensureDaemon();
     int selectedRow() const;
     void openPath(const QString &path);
     void revealPath(const QString &path);
@@ -56,18 +79,28 @@ private:
     bool autostartEnabled() const;
 
     DaemonClient *m_client = nullptr;
+    GuiStartup m_startup;
     QLineEdit *m_search = nullptr;
     QTableView *m_table = nullptr;
     QStandardItemModel *m_model = nullptr;
     QLabel *m_status = nullptr;
     QTimer *m_debounce = nullptr;
+    QTimer *m_daemonPollTimer = nullptr;
     QToolButton *m_menuButton = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_autostartAction = nullptr;
     QAction *m_quitAction = nullptr;
     QAction *m_showAction = nullptr;
     Hotkey *m_hotkey = nullptr;
+    QThread *m_queryThread = nullptr;
+    QueryWorker *m_worker = nullptr;
     QVector<SearchResult> m_results;
+    quint64 m_latestSequence = 0;
+    bool m_queryInFlight = false;
+    bool m_pending = false;
+    QString m_pendingQuery;
+    bool m_daemonStarting = false;
+    QElapsedTimer m_daemonStartElapsed;
     bool m_trayAvailable = false;
     bool m_allowQuit = false;
 };

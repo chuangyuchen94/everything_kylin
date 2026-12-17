@@ -76,6 +76,12 @@ path = /data/work
 - 快照元数据 `snapshot-<gen>.meta` 记录根目录列表和排除规则。启动时只有元数据与当前配置一致才复用快照；改了根目录或 exclude 会自动全量重建；
 - 多根时基础快照按根分开存：`base-<gen>-<i>.kidx` / `dirs-<gen>-<i>.state`（单根仍用 `base-<gen>.kidx`）；查询会合并所有根的结果；`status` 除总计数外还输出 `roots=N` 和 `root[i].path/base_files/base_segments/base_path`。
 
+## 守护进程自启与单实例
+
+- `ksearchd <原有参数> --install-autostart`：把当前可执行文件路径和原有参数（如 `--config`）写入用户级 `~/.config/autostart/ksearchd.desktop`，登录后自动在后台启动守护进程；不会写系统目录，不需要 root；
+- `ksearchd --uninstall-autostart`：删除该自启动项；
+- 守护进程启动时会在数据目录对 `ksearchd.lock` 加 `flock` 排他锁；同一个数据目录不能同时运行或启动两个守护进程，第二个会立即报错退出。界面自动拉起、用户级自启和手动启动同时发生时，由这把锁保证只有一个进程真正建索引。
+
 ## 已知边界
 
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；

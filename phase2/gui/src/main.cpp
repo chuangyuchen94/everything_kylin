@@ -2,8 +2,11 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QPixmap>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QTextStream>
 
@@ -12,12 +15,47 @@ const char *kUsage =
     "ksearchgui — 麒麟文件搜索 Qt5 界面\n"
     "\n"
     "用法:\n"
-    "  ksearchgui [--socket <路径>] [--hidden]\n"
+    "  ksearchgui [--socket <路径>] [--config <文件>] [--daemon <ksearchd路径>]\n"
+    "             [--no-launch-daemon] [--hidden]\n"
     "  ksearchgui --self-test [--socket <路径>] --pattern <查询文本> [--screenshot <png>]\n"
+    "  ksearchgui --self-test-launch [--socket <路径>] [--config <文件>] [--daemon <路径>]\n"
+    "             --pattern <查询文本> [--screenshot <png>]\n"
     "\n"
     "默认 socket: $XDG_RUNTIME_DIR/kylin-search.sock\n"
-    "  --hidden      启动后只驻留托盘，不显示主窗口\n"
-    "  --self-test   不进入事件循环，执行一次查询检查界面模型并退出（用于无头测试）\n";
+    "  --hidden           启动后只驻留托盘，不显示主窗口\n"
+    "  --config           守护进程未运行时启动它所用的配置文件；不传则使用默认配置（若存在）\n"
+    "  --daemon           指定 ksearchd 路径；默认找同目录或 PATH 里的 ksearchd\n"
+    "  --no-launch-daemon 不自动拉起守护进程\n"
+    "  --self-test        不进入事件循环，执行一次查询检查界面模型并退出（不自动拉起守护）\n"
+    "  --self-test-async  与 --self-test 类似，但走后台查询线程；需先有守护进程\n"
+    "  --self-test-launch 与 --self-test 类似，但会先测试自动拉起守护进程；可与 --self-test-async 组合\n";
+
+QString expandTilde(const QString &path)
+{
+    if (path == QStringLiteral("~")) {
+        return QDir::homePath();
+    }
+    if (path.startsWith(QStringLiteral("~/"))) {
+        return QDir::homePath() + path.mid(1);
+    }
+    return path;
+}
+
+QString defaultConfigPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/kylin-search/config.ini");
+}
+
+bool waitForDaemon(MainWindow &window, int timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!window.daemonReady() && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    }
+    return window.daemonReady();
+}
 }
 
 int main(int argc, char *argv[])
@@ -27,13 +65,19 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("ksearchgui"));
     QCoreApplication::setOrganizationName(QStringLiteral("KylinSearch"));
+    qRegisterMetaType<QVector<SearchResult>>("QVector<SearchResult>");
 
     const QStringList args = QCoreApplication::arguments();
     QString socketPath;
     QString pattern;
     QString screenshotPath;
+    QString configPath;
+    QString daemonPath;
     bool hidden = false;
     bool selfTest = false;
+    bool selfTestLaunch = false;
+    bool selfTestAsync = false;
+    bool noLaunch = false;
     for (int i = 1; i < args.size(); ++i) {
         const QString &argument = args.at(i);
         if (argument == QStringLiteral("--help") || argument == QStringLiteral("-h")) {
@@ -44,6 +88,13 @@ int main(int argc, char *argv[])
             hidden = true;
         } else if (argument == QStringLiteral("--self-test")) {
             selfTest = true;
+        } else if (argument == QStringLiteral("--self-test-launch")) {
+            selfTestLaunch = true;
+        } else if (argument == QStringLiteral("--self-test-async")) {
+            selfTestAsync = true;
+            selfTest = true;
+        } else if (argument == QStringLiteral("--no-launch-daemon")) {
+            noLaunch = true;
         } else if (argument == QStringLiteral("--socket") && i + 1 < args.size()) {
             socketPath = args.at(++i);
         } else if (argument.startsWith(QStringLiteral("--socket="))) {
@@ -56,6 +107,14 @@ int main(int argc, char *argv[])
             screenshotPath = args.at(++i);
         } else if (argument.startsWith(QStringLiteral("--screenshot="))) {
             screenshotPath = argument.mid(QStringLiteral("--screenshot=").size());
+        } else if (argument == QStringLiteral("--config") && i + 1 < args.size()) {
+            configPath = args.at(++i);
+        } else if (argument.startsWith(QStringLiteral("--config="))) {
+            configPath = argument.mid(QStringLiteral("--config=").size());
+        } else if (argument == QStringLiteral("--daemon") && i + 1 < args.size()) {
+            daemonPath = args.at(++i);
+        } else if (argument.startsWith(QStringLiteral("--daemon="))) {
+            daemonPath = argument.mid(QStringLiteral("--daemon=").size());
         } else {
             QTextStream(stderr) << QStringLiteral("未知参数: %1\n%2").arg(argument, QString::fromUtf8(kUsage));
             return 2;
@@ -71,14 +130,47 @@ int main(int argc, char *argv[])
         socketPath = QString::fromLocal8Bit(runtimeDir) + QStringLiteral("/kylin-search.sock");
     }
 
+    QString daemonConfig;
+    if (!configPath.isEmpty()) {
+        daemonConfig = expandTilde(configPath);
+    } else {
+        const QString candidate = defaultConfigPath();
+        if (QFileInfo::exists(candidate)) {
+            daemonConfig = candidate;
+        }
+    }
+
     DaemonClient client(socketPath);
 
-    if (selfTest) {
+    GuiStartup startup;
+    startup.daemonPath = daemonPath.isEmpty() ? QString() : expandTilde(daemonPath);
+    startup.daemonConfig = daemonConfig;
+
+    if (selfTest || selfTestLaunch) {
         if (pattern.isEmpty()) {
             pattern = QStringLiteral("报告");
         }
-        MainWindow window(&client, false);
-        window.setQueryAndRun(pattern);
+        startup.autoLaunchDaemon = selfTestLaunch && !noLaunch;
+        MainWindow window(&client, false, startup);
+        if (selfTestLaunch && !waitForDaemon(window, 30000)) {
+            QTextStream(stderr) << QStringLiteral("守护进程没有在 30 秒内就绪\n");
+            return 1;
+        }
+        const bool asyncMode = selfTestAsync || selfTestLaunch;
+        if (asyncMode) {
+            window.setQueryAsync(pattern);
+            QElapsedTimer queryTimer;
+            queryTimer.start();
+            while (!window.queryIdle() && queryTimer.elapsed() < 15000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            }
+            if (!window.queryIdle()) {
+                QTextStream(stderr) << QStringLiteral("后台查询没有在 15 秒内完成\n");
+                return 1;
+            }
+        } else {
+            window.setQueryAndRun(pattern);
+        }
         if (!screenshotPath.isEmpty()) {
             window.show();
             QCoreApplication::processEvents();
@@ -97,11 +189,10 @@ int main(int argc, char *argv[])
         return window.resultCount() > 0 ? 0 : 1;
     }
 
-    MainWindow window(&client, true);
+    startup.autoLaunchDaemon = !noLaunch;
+    MainWindow window(&client, true, startup);
     if (hidden && window.trayAvailable()) {
-        if (QSystemTrayIcon::isSystemTrayAvailable()) {
-            QTextStream(stderr) << QStringLiteral("[ksearchgui] 已启动并驻留托盘，按 Ctrl+Alt+F 显示\n");
-        }
+        QTextStream(stderr) << QStringLiteral("[ksearchgui] 已启动并驻留托盘，按 Ctrl+Alt+F 显示\n");
     } else {
         window.show();
     }

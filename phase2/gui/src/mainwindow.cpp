@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include "hotkey.h"
+#include "queryworker.h"
 
 #include <QAction>
 #include <QApplication>
@@ -22,8 +23,9 @@
 #include <QPainter>
 #include <QProcess>
 #include <QSignalBlocker>
-#include <QStandardItemModel>
 #include <QStandardPaths>
+#include <QThread>
+#include <QStandardItemModel>
 #include <QStatusBar>
 #include <QTableView>
 #include <QTextStream>
@@ -85,9 +87,10 @@ QString desktopExecEscape(QString path)
 }
 }
 
-MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, QWidget *parent)
+MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, const GuiStartup &startup, QWidget *parent)
     : QMainWindow(parent)
     , m_client(client)
+    , m_startup(startup)
 {
     setWindowTitle(QStringLiteral("麒麟文件搜索"));
     resize(1040, 640);
@@ -96,6 +99,18 @@ MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, QWidget *parent)
     buildUi();
     buildMenus();
     setupTray();
+
+    m_queryThread = new QThread(this);
+    m_worker = new QueryWorker(m_client->socketPath());
+    m_worker->moveToThread(m_queryThread);
+    connect(m_queryThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(this, &MainWindow::queryRequested, m_worker, &QueryWorker::run, Qt::QueuedConnection);
+    connect(m_worker, &QueryWorker::finished, this, &MainWindow::onQueryFinished, Qt::QueuedConnection);
+    m_queryThread->start();
+
+    m_daemonPollTimer = new QTimer(this);
+    m_daemonPollTimer->setInterval(300);
+    connect(m_daemonPollTimer, &QTimer::timeout, this, &MainWindow::pollDaemonStart);
 
     QString hotkeyNote;
     if (enableHotkey) {
@@ -108,11 +123,28 @@ MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, QWidget *parent)
             hotkeyNote = QStringLiteral(" · 全局快捷键不可用：%1").arg(error);
         }
     }
-    m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条%2").arg(kMaxResults).arg(hotkeyNote));
+    ensureDaemon();
+    if (!m_daemonStarting) {
+        m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条%2").arg(kMaxResults).arg(hotkeyNote));
+    }
     m_search->setFocus();
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow()
+{
+    if (m_daemonPollTimer) {
+        m_daemonPollTimer->stop();
+    }
+    if (m_queryThread) {
+        m_queryThread->quit();
+        m_queryThread->wait();
+    }
+}
+
+bool MainWindow::daemonReady() const
+{
+    return !m_daemonStarting && m_client->canConnect();
+}
 
 void MainWindow::buildUi()
 {
@@ -171,18 +203,18 @@ void MainWindow::buildUi()
     m_debounce = new QTimer(this);
     m_debounce->setSingleShot(true);
     m_debounce->setInterval(60);
-    connect(m_debounce, &QTimer::timeout, this, &MainWindow::runQuery);
+    connect(m_debounce, &QTimer::timeout, this, &MainWindow::requestQuery);
     connect(m_search, &QLineEdit::textChanged, this, [this]() {
         if (m_search->text().trimmed().isEmpty()) {
             m_debounce->stop();
-            runQuery();
+            requestQuery();
         } else {
             m_debounce->start();
         }
     });
     connect(m_search, &QLineEdit::returnPressed, this, [this]() {
         m_debounce->stop();
-        runQuery();
+        requestQuery();
     });
     connect(m_table, &QTableView::doubleClicked, this, &MainWindow::onDoubleClicked);
     connect(m_table, &QTableView::customContextMenuRequested, this, &MainWindow::onContextMenu);
@@ -242,6 +274,14 @@ void MainWindow::setQueryAndRun(const QString &pattern)
     runQuery();
 }
 
+void MainWindow::setQueryAsync(const QString &pattern)
+{
+    const QSignalBlocker blocker(m_search);
+    m_search->setText(pattern);
+    m_debounce->stop();
+    requestQuery();
+}
+
 QString MainWindow::firstResultPath() const
 {
     return m_results.isEmpty() ? QString() : m_results.first().path;
@@ -277,6 +317,144 @@ void MainWindow::runQuery()
         m_status->setText(QStringLiteral("找到 %1 条结果 · %2 ms")
                               .arg(m_results.size())
                               .arg(timer.elapsed()));
+    }
+}
+
+void MainWindow::requestQuery()
+{
+    ++m_latestSequence;
+    m_pendingQuery = m_search->text().trimmed();
+    m_pending = true;
+    dispatchPending();
+}
+
+void MainWindow::dispatchPending()
+{
+    if (!m_pending || m_queryInFlight) {
+        return;
+    }
+    if (m_daemonStarting) {
+        m_status->setText(QStringLiteral("正在启动索引服务（首次构建索引可能需要几秒）…"));
+        return;
+    }
+    if (m_pendingQuery.isEmpty()) {
+        m_pending = false;
+        m_results.clear();
+        m_model->removeRows(0, m_model->rowCount());
+        m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条").arg(kMaxResults));
+        return;
+    }
+    if (!m_client->canConnect()) {
+        if (m_startup.autoLaunchDaemon) {
+            ensureDaemon();
+            if (m_daemonStarting) {
+                m_status->setText(QStringLiteral("正在启动索引服务（首次构建索引可能需要几秒）…"));
+                return;
+            }
+        }
+        m_pending = false;
+        m_results.clear();
+        m_model->removeRows(0, m_model->rowCount());
+        m_status->setText(QStringLiteral("查询失败：无法连接守护进程，请先启动 ksearchd"));
+        return;
+    }
+
+    const quint64 sequence = m_latestSequence;
+    const QString query = m_pendingQuery;
+    m_pending = false;
+    m_queryInFlight = true;
+    m_status->setText(QStringLiteral("正在查询…"));
+    emit queryRequested(sequence, query, kMaxResults);
+}
+
+void MainWindow::onQueryFinished(quint64 sequence, QVector<SearchResult> results, qint64 elapsedMs, QString error)
+{
+    m_queryInFlight = false;
+    if (sequence == m_latestSequence) {
+        if (!error.isEmpty()) {
+            m_results.clear();
+            m_model->removeRows(0, m_model->rowCount());
+            m_status->setText(QStringLiteral("查询失败：%1").arg(error));
+        } else {
+            m_results = results;
+            populate();
+            if (m_results.size() >= kMaxResults) {
+                m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（达到上限，请继续细化关键字）")
+                                      .arg(m_results.size())
+                                      .arg(elapsedMs));
+            } else {
+                m_status->setText(QStringLiteral("找到 %1 条结果 · %2 ms")
+                                      .arg(m_results.size())
+                                      .arg(elapsedMs));
+            }
+        }
+    }
+    dispatchPending();
+}
+
+void MainWindow::ensureDaemon()
+{
+    if (m_client->canConnect()) {
+        if (m_daemonPollTimer) {
+            m_daemonPollTimer->stop();
+        }
+        m_daemonStarting = false;
+        return;
+    }
+    if (!m_startup.autoLaunchDaemon) {
+        return;
+    }
+    QString daemon = m_startup.daemonPath;
+    if (daemon.isEmpty()) {
+        const QString sibling = QCoreApplication::applicationDirPath() + QStringLiteral("/ksearchd");
+        if (QFileInfo(sibling).isExecutable()) {
+            daemon = sibling;
+        } else {
+            daemon = QStandardPaths::findExecutable(QStringLiteral("ksearchd"));
+        }
+    }
+    if (daemon.isEmpty() || !QFileInfo(daemon).isExecutable()) {
+        m_status->setText(QStringLiteral("守护进程未运行，且找不到 ksearchd 可执行文件"));
+        return;
+    }
+    QStringList args;
+    if (!m_startup.daemonConfig.isEmpty() && QFileInfo::exists(m_startup.daemonConfig)) {
+        args << QStringLiteral("--config") << m_startup.daemonConfig;
+    }
+    args << QStringLiteral("--socket") << m_client->socketPath();
+    QProcess process;
+    process.setProgram(daemon);
+    process.setArguments(args);
+    // 必须重定向标准流：否则守护进程会继承界面的 stdout/stderr，脚本里用 $(...) 捕获
+    // 界面输出时会一直等到守护进程退出。
+    process.setStandardInputFile(QProcess::nullDevice());
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    qint64 daemonPid = 0;
+    if (!process.startDetached(&daemonPid)) {
+        m_status->setText(QStringLiteral("无法启动守护进程：%1").arg(daemon));
+        return;
+    }
+    m_daemonStarting = true;
+    m_daemonStartElapsed.restart();
+    m_daemonPollTimer->start();
+    m_status->setText(QStringLiteral("守护进程未运行，正在启动索引服务（首次构建索引可能需要几秒）…"));
+}
+
+void MainWindow::pollDaemonStart()
+{
+    if (m_client->canConnect()) {
+        m_daemonStarting = false;
+        m_daemonPollTimer->stop();
+        m_status->setText(QStringLiteral("索引服务已就绪"));
+        dispatchPending();
+        return;
+    }
+    if (m_daemonStartElapsed.elapsed() > 60000) {
+        m_daemonStarting = false;
+        m_daemonPollTimer->stop();
+        m_pending = false;
+        m_status->setText(QStringLiteral("启动守护进程超时，请检查 ksearchd 是否可正常运行"));
     }
 }
 

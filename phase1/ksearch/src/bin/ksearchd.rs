@@ -12,7 +12,9 @@ mod platform {
     use std::env;
     use std::fs;
     use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::os::raw::c_int;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Component, Path, PathBuf};
     use std::process;
@@ -28,6 +30,8 @@ ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和�
   ksearchd [--config <文件>] [--root <目录>] [--data-dir <目录>] [--socket <路径>]
            [--segment-size 100000] [--reindex-threshold 20000]
            [--periodic-reindex-secs 0] [--reconcile-interval-secs 60]
+  ksearchd [现有参数...] --install-autostart     # 写用户级 ~/.config/autostart/ksearchd.desktop
+  ksearchd --uninstall-autostart                 # 删除该自启动项
 
 配置:
   --config 指向一个 INI 风格配置文件；配置文件里可写多个 [root] 和 exclude。
@@ -247,6 +251,92 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             periodic_reindex_secs,
             reconcile_interval_secs,
         })
+    }
+
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    struct InstanceLock {
+        _file: fs::File,
+    }
+
+    fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, String> {
+        let path = data_dir.join("ksearchd.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("无法打开锁文件 {}: {}", path.display(), error))?;
+        let result = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if result != 0 {
+            return Err(format!(
+                "已有守护进程在运行或启动中（数据目录锁 {} 被占用）",
+                path.display()
+            ));
+        }
+        Ok(InstanceLock { _file: file })
+    }
+
+    fn desktop_quote(value: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            match ch {
+                '"' | '`' | '$' | '\\' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn autostart_file_path(home: &Path) -> PathBuf {
+        env_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("autostart/ksearchd.desktop")
+    }
+
+    fn manage_autostart(args: &[String], install: bool) -> Result<(), String> {
+        let home = env_path("HOME").ok_or_else(|| "环境变量 HOME 未设置".to_string())?;
+        let path = autostart_file_path(&home);
+        if !install {
+            match fs::remove_file(&path) {
+                Ok(_) => println!("已移除开机自启动: {}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("开机自启动项本来就不存在: {}", path.display())
+                }
+                Err(error) => return Err(format!("无法删除 {}: {}", path.display(), error)),
+            }
+            return Ok(());
+        }
+        let program = env::current_exe()
+            .map_err(|error| format!("无法获取当前可执行文件路径: {}", error))?;
+        let mut exec_parts = vec![desktop_quote(&program.to_string_lossy())];
+        for arg in args {
+            if arg == "--install-autostart" || arg == "--uninstall-autostart" {
+                continue;
+            }
+            exec_parts.push(desktop_quote(arg));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("无法创建自启动目录 {}: {}", parent.display(), error))?;
+        }
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=Kylin Search Indexer\nComment=Kylin file search daemon\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exec_parts.join(" ")
+        );
+        fs::write(&path, content)
+            .map_err(|error| format!("无法写入 {}: {}", path.display(), error))?;
+        println!("已启用开机自启动: {}", path.display());
+        println!("每次登录会自动运行: {}", exec_parts.join(" "));
+        Ok(())
     }
 
     fn prepare_socket(socket: &Path) -> Result<(), String> {
@@ -504,9 +594,18 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             print!("{}", USAGE);
             return Ok(());
         }
+        let install_autostart = args.iter().any(|arg| arg == "--install-autostart");
+        let uninstall_autostart = args.iter().any(|arg| arg == "--uninstall-autostart");
+        if install_autostart && uninstall_autostart {
+            return Err("--install-autostart 和 --uninstall-autostart 不能同时使用".to_string());
+        }
+        if install_autostart || uninstall_autostart {
+            return manage_autostart(&args, install_autostart);
+        }
         if let Some(unknown) = args.iter().find(|argument| argument.starts_with("--")
             && !["--config", "--root", "--data-dir", "--socket", "--segment-size",
-                 "--reindex-threshold", "--periodic-reindex-secs", "--reconcile-interval-secs"]
+                 "--reindex-threshold", "--periodic-reindex-secs", "--reconcile-interval-secs",
+                 "--install-autostart", "--uninstall-autostart"]
                 .contains(&argument.as_str())
             && !argument.contains('='))
         {
@@ -519,6 +618,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         let data_dir = fs::canonicalize(&options.data_dir)
             .map_err(|error| format!("无法解析数据目录 {}: {}", options.data_dir.display(), error))?;
 
+        let _instance_lock = acquire_instance_lock(&data_dir)?;
         let mut excludes = options.excludes.clone();
         for root in &options.roots {
             if root == &data_dir || root.starts_with(&data_dir) {

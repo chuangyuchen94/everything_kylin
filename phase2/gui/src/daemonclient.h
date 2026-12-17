@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QMetaType>
 #include <QString>
 #include <QVector>
 
@@ -11,10 +12,14 @@ struct SearchResult {
     bool fromDelta = false;
     bool isDir = false;
 };
+Q_DECLARE_METATYPE(SearchResult)
 
 class DaemonClient {
 public:
     explicit DaemonClient(const QString &socketPath);
+
+    const QString &socketPath() const { return m_socketPath; }
+    bool canConnect() const;
 
     bool search(const QString &query,
                 int limit,

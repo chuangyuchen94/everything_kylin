@@ -44,6 +44,8 @@
 
 - 搜索框示例：`报告 ext:pdf`、`项目 | 方案`、`!草稿`、`type:dir 报告`、`size:>10m`、`path:项目`、`"alpha beta"`、`rep*.txt`；
 - 全局快捷键默认 `Ctrl+Alt+F`；关闭窗口驻留托盘；“菜单 → 开机自动启动”只写 `~/.config/autostart/ksearchgui.desktop`；
+- `ksearchgui` 启动时如果守护进程未运行，会自动拉起同目录/PATH 里的 `ksearchd`（`--no-launch-daemon` 可关闭；`--config` 可指定守护进程配置）；
+- 守护进程可单独注册开机自启：`./ksearchd --config <配置> --install-autostart`，`--uninstall-autostart` 删除；同一数据目录有单实例锁，重复启动会立即退出；
 - `ksearchgui` 依赖系统已有的 Qt5 5.12.x 运行库（`libQt5Core/Gui/Widgets`）和 libX11，目标麒麟已带 Qt 5.12.12。界面在 `ubuntu:20.04`（Qt 5.12.8、glibc 2.31）中构建，源码和 Docker 构建脚本在 `source/phase2/gui/`；
 - 界面尚未在目标机验证 UKUI 主题、fcitx 输入和全局快捷键的最终表现，需要在麒麟桌面上实测。
 
@@ -59,6 +61,7 @@ bash tests/query_search_linux.sh
 
 # 界面无头冒烟测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
+bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉起、后台查询
 ```
 
 ## 已知边界
