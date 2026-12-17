@@ -2,8 +2,8 @@
 
 use crate::dirstate::{dir_times_now, DirTimes};
 use crate::engine::{
-    bytes_to_path, join_child, read_engine, reconcile_plan, start_reindex, stat_regular_file,
-    write_engine, Op, ReconcilePlan, Shared,
+    bytes_to_path, join_child, read_engine, start_reindex, stat_regular_file, write_engine, Op,
+    ReconcilePlan, Shared,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -163,6 +163,13 @@ impl Watcher {
     }
 
     /// 启动时在扫描基础快照之前调用：只挂 watch，不收集文件。
+    /// 多根目录首次构建时使用：给每个根及其子目录挂 watch。
+    pub fn watch_trees_initial(&mut self, roots: &[Vec<u8>]) {
+        for root in roots {
+            self.watch_tree_initial(root);
+        }
+    }
+
     pub fn watch_tree_initial(&mut self, root: &[u8]) {
         self.add_watch(root);
         let path = bytes_to_path(root);
@@ -332,13 +339,7 @@ impl Watcher {
     pub fn reconcile_once(&mut self, shared: &Arc<Shared>) -> ReconcilePlan {
         let mut plan = {
             let engine = read_engine(shared);
-            reconcile_plan(
-                &shared.root_bytes,
-                engine.base.as_deref(),
-                &engine.overlay,
-                &mut self.dir_times,
-                &shared.excludes_bytes,
-            )
+            engine.plan_reconcile(&mut self.dir_times, &shared.excludes_bytes)
         };
 
         for directory in &plan.removed_dirs {

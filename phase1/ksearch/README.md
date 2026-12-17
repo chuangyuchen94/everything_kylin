@@ -43,6 +43,39 @@
 
 **索引格式版本已升到 3**：阶段 1b 生成的 v2 快照会被新二进制视为不兼容，首次启动会自动重新全量构建一次，不需要手工删除。
 
+## 配置文件与多根目录
+
+`ksearchd` 支持 INI 风格配置文件和多个根目录。模板见 `config.example.ini`，默认位置是 `~/.config/kylin-search/config.ini`：
+
+```ini
+[general]
+data_dir = ~/.local/share/kylin-search
+socket = /tmp/ksearchd.sock
+segment_size = 100000
+reindex_threshold = 20000
+periodic_reindex_secs = 0
+reconcile_interval_secs = 60
+exclude = .cache
+exclude = .local/share/Trash
+exclude = /mnt/backup
+
+[root]
+path = ~/Documents
+
+[root]
+path = /data/work
+```
+
+规则：
+
+- 启动时显式传 `--config <文件>` 就用该配置；不传 `--root` 且默认配置文件存在时自动使用它；传 `--root` 则保持原来的单根行为；
+- `--config` 和 `--root` 不能同时使用；`--data-dir`、`--socket`、`--segment-size`、`--reindex-threshold`、`--periodic-reindex-secs`、`--reconcile-interval-secs` 命令行参数会覆盖配置文件里的同名项；
+- `[root]` 可重复，至少一个；根目录不能相同或互相包含；
+- `exclude` 可重复：绝对路径直接排除；相对路径按每个根目录解析，例如 `.cache` 表示每个根下的 `.cache`（只匹配这一层路径，不是任意深度的同名目录；需要排除深层目录请写绝对路径）；
+- 数据目录如果位于某个根目录内，会自动加入排除列表；根目录不能位于数据目录内部；
+- 快照元数据 `snapshot-<gen>.meta` 记录根目录列表和排除规则。启动时只有元数据与当前配置一致才复用快照；改了根目录或 exclude 会自动全量重建；
+- 多根时基础快照按根分开存：`base-<gen>-<i>.kidx` / `dirs-<gen>-<i>.state`（单根仍用 `base-<gen>.kidx`）；查询会合并所有根的结果；`status` 除总计数外还输出 `roots=N` 和 `root[i].path/base_files/base_segments/base_path`。
+
 ## 已知边界
 
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；
@@ -77,6 +110,7 @@ Linux 端到端测试（都在 `mktemp -d` 临时目录里操作）：
 bash tests/smoke_linux.sh                 # 阶段 1a 回归
 bash tests/snapshot_reconcile_linux.sh    # 快照复用 + 目录对账回归
 bash tests/query_search_linux.sh          # 查询语法、目录结果、Unicode、动态目录
+bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclude、快照匹配
 ```
 
 ## 麒麟上的用法

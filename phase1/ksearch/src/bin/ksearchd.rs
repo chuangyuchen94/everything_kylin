@@ -1,18 +1,20 @@
 #[cfg(target_os = "linux")]
 mod platform {
+    use ksearch::config::{parse_config, FileConfig};
     use ksearch::engine::{
-        build_snapshot, load_latest_snapshot, read_engine, start_reindex, Engine, Shared,
+        build_snapshot_multi, load_latest_snapshot_multi, read_engine, start_reindex, Engine,
+        Shared,
     };
     use ksearch::index::QueryMode;
     use ksearch::inotify::Watcher;
     use ksearch::protocol::{hex_decode, hex_encode, one_line};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::env;
     use std::fs;
     use std::io::{BufRead, BufReader, BufWriter, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, RwLock};
@@ -20,12 +22,32 @@ mod platform {
     use std::time::{Duration, Instant};
 
     const USAGE: &str = "\
-ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
+ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和配置文件）
 
 用法:
-  ksearchd [--root <目录>] [--data-dir <目录>] [--socket <路径>]
+  ksearchd [--config <文件>] [--root <目录>] [--data-dir <目录>] [--socket <路径>]
            [--segment-size 100000] [--reindex-threshold 20000]
            [--periodic-reindex-secs 0] [--reconcile-interval-secs 60]
+
+配置:
+  --config 指向一个 INI 风格配置文件；配置文件里可写多个 [root] 和 exclude。
+  不传 --root 且默认配置 ~/.config/kylin-search/config.ini 存在时会自动使用它。
+  --config 与 --root 不能同时使用；其余命令行参数会覆盖配置文件里的同名项。
+
+配置示例:
+  [general]
+  data_dir = ~/.local/share/kylin-search
+  socket = /tmp/ksearchd.sock
+  segment_size = 100000
+  reindex_threshold = 20000
+  reconcile_interval_secs = 60
+  exclude = .cache
+  exclude = /mnt/backup
+
+  [root]
+  path = ~/Documents
+  [root]
+  path = /data/work
 
 默认:
   --root                     $HOME
@@ -34,14 +56,14 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
   --periodic-reindex-secs    0 表示不做定时全量重建；溢出/阈值/手动 REINDEX 仍会触发
   --reconcile-interval-secs  60 表示每 60 秒做一轮目录 mtime 对账；0 关闭
 
-启动时如果数据目录里有完整的 base + dirs 快照，会直接 mmap 复用并只做目录对账，
-不再全量扫描；否则先全量扫描建第一份快照。
-
-本进程在前台运行；由用户级自启或终端手动启动，不需要 root。
+exclude 为绝对路径时直接排除该目录；为相对路径时按每个根目录解析（例如 .cache
+表示 <root>/.cache）。启动时若数据目录里有与当前根目录/排除规则匹配的快照，会直接
+mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
 ";
 
     struct Options {
-        root: PathBuf,
+        roots: Vec<PathBuf>,
+        excludes: Vec<PathBuf>,
         data_dir: PathBuf,
         socket: PathBuf,
         segment_size: usize,
@@ -70,43 +92,154 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
         env::var_os(name).map(PathBuf::from).filter(|path| !path.as_os_str().is_empty())
     }
 
+    fn expand_user_path(raw: &str, home: &Path) -> PathBuf {
+        if raw == "~" {
+            home.to_path_buf()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+
+    fn clean_lexical(path: PathBuf) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    fn number_arg<T: std::str::FromStr>(
+        args: &[String],
+        cli_name: &str,
+        config_value: Option<T>,
+        default: T,
+    ) -> Result<T, String> {
+        match arg_value(args, cli_name) {
+            Some(raw) => raw
+                .parse::<T>()
+                .map_err(|_| format!("{} 的数值无效: {}", cli_name, raw)),
+            None => Ok(config_value.unwrap_or(default)),
+        }
+    }
+
     fn parse_options(args: &[String]) -> Result<Options, String> {
-        let home = env_path("HOME").ok_or_else(|| "环境变量 HOME 未设置，请显式传 --root 和 --data-dir".to_string())?;
-        let root = arg_value(args, "--root")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.clone());
-        let data_dir = arg_value(args, "--data-dir")
-            .map(PathBuf::from)
+        let home = env_path("HOME")
+            .ok_or_else(|| "环境变量 HOME 未设置，请显式传 --root 和 --data-dir".to_string())?;
+        let explicit_config = arg_value(args, "--config");
+        let cli_root = arg_value(args, "--root");
+        if explicit_config.is_some() && cli_root.is_some() {
+            return Err("--config 和 --root 不能同时使用；根目录写在配置文件的 [root] 里".to_string());
+        }
+
+        let default_config = env_path("XDG_CONFIG_HOME")
+            .map(|base| base.join("kylin-search/config.ini"))
+            .unwrap_or_else(|| home.join(".config/kylin-search/config.ini"));
+        let config_path = if let Some(raw) = explicit_config {
+            Some(expand_user_path(&raw, &home))
+        } else if cli_root.is_none() && default_config.is_file() {
+            Some(default_config)
+        } else {
+            None
+        };
+        let file_config: FileConfig = if let Some(path) = &config_path {
+            if !path.is_file() {
+                return Err(format!("配置文件不存在: {}", path.display()));
+            }
+            let text = fs::read_to_string(path)
+                .map_err(|error| format!("无法读取配置文件 {}: {}", path.display(), error))?;
+            parse_config(&text).map_err(|error| format!("配置文件 {}: {}", path.display(), error))?
+        } else {
+            FileConfig::default()
+        };
+
+        let raw_roots: Vec<PathBuf> = if config_path.is_some() {
+            file_config.roots.clone()
+        } else {
+            vec![PathBuf::from(cli_root.unwrap_or_else(|| home.to_string_lossy().into_owned()))]
+        };
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+        for raw in raw_roots {
+            let candidate = expand_user_path(&raw.to_string_lossy(), &home);
+            let canonical = fs::canonicalize(&candidate)
+                .map_err(|error| format!("根目录不可用 {}: {}", candidate.display(), error))?;
+            if !canonical.is_dir() {
+                return Err(format!("根路径不是目录: {}", canonical.display()));
+            }
+            if seen_roots.insert(canonical.clone()) {
+                roots.push(canonical);
+            }
+        }
+        if roots.is_empty() {
+            return Err("至少需要一个根目录".to_string());
+        }
+        for (i, left) in roots.iter().enumerate() {
+            for (j, right) in roots.iter().enumerate() {
+                if i != j && (left == right || left.starts_with(right)) {
+                    return Err(format!(
+                        "根目录不能相同或互相包含: {} 与 {}",
+                        left.display(),
+                        right.display()
+                    ));
+                }
+            }
+        }
+
+        let data_dir_raw = arg_value(args, "--data-dir").map(PathBuf::from)
+            .or_else(|| file_config.data_dir.as_ref().map(|path| expand_user_path(&path.to_string_lossy(), &home)))
             .or_else(|| env_path("XDG_DATA_HOME").map(|base| base.join("kylin-search")))
             .unwrap_or_else(|| home.join(".local/share/kylin-search"));
-        let socket = arg_value(args, "--socket").map(PathBuf::from).unwrap_or_else(|| {
-            if let Some(runtime) = env_path("XDG_RUNTIME_DIR") {
-                runtime.join("kylin-search.sock")
-            } else {
-                PathBuf::from(format!("/tmp/ksearchd-{}.sock", process::id()))
-            }
-        });
-        let segment_size: usize = arg_value(args, "--segment-size")
-            .unwrap_or_else(|| "100000".to_string())
-            .parse()
-            .map_err(|_| "--segment-size 必须是正整数".to_string())?;
+        let data_dir = clean_lexical(data_dir_raw);
+
+        let socket = arg_value(args, "--socket").map(PathBuf::from)
+            .map(|path| expand_user_path(&path.to_string_lossy(), &home))
+            .or_else(|| file_config.socket.as_ref().map(|path| expand_user_path(&path.to_string_lossy(), &home)))
+            .unwrap_or_else(|| {
+                if let Some(runtime) = env_path("XDG_RUNTIME_DIR") {
+                    runtime.join("kylin-search.sock")
+                } else {
+                    PathBuf::from(format!("/tmp/ksearchd-{}.sock", process::id()))
+                }
+            });
+
+        let segment_size: usize = number_arg(args, "--segment-size", file_config.segment_size, 100_000)?;
         if segment_size == 0 || segment_size > 10_000_000 {
             return Err("--segment-size 取值范围为 1..10000000".to_string());
         }
-        let reindex_threshold: usize = arg_value(args, "--reindex-threshold")
-            .unwrap_or_else(|| "20000".to_string())
-            .parse()
-            .map_err(|_| "--reindex-threshold 必须是非负整数".to_string())?;
-        let periodic_reindex_secs: u64 = arg_value(args, "--periodic-reindex-secs")
-            .unwrap_or_else(|| "0".to_string())
-            .parse()
-            .map_err(|_| "--periodic-reindex-secs 必须是非负整数".to_string())?;
-        let reconcile_interval_secs: u64 = arg_value(args, "--reconcile-interval-secs")
-            .unwrap_or_else(|| "60".to_string())
-            .parse()
-            .map_err(|_| "--reconcile-interval-secs 必须是非负整数".to_string())?;
+        let reindex_threshold: usize = number_arg(args, "--reindex-threshold", file_config.reindex_threshold, 20_000)?;
+        let periodic_reindex_secs: u64 = number_arg(args, "--periodic-reindex-secs", file_config.periodic_reindex_secs, 0)?;
+        let reconcile_interval_secs: u64 = number_arg(
+            args,
+            "--reconcile-interval-secs",
+            file_config.reconcile_interval_secs,
+            60,
+        )?;
+
+        let mut excludes: Vec<PathBuf> = Vec::new();
+        for raw in &file_config.excludes {
+            let expanded = expand_user_path(raw, &home);
+            if expanded.is_absolute() {
+                excludes.push(clean_lexical(expanded));
+            } else {
+                for root in &roots {
+                    excludes.push(clean_lexical(root.join(raw)));
+                }
+            }
+        }
+        excludes.sort();
+        excludes.dedup();
+
         Ok(Options {
-            root,
+            roots,
+            excludes,
             data_dir,
             socket,
             segment_size,
@@ -142,28 +275,72 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
     fn status_lines(shared: &Shared) -> Vec<String> {
         let engine = read_engine(shared);
         let mut lines = Vec::new();
-        lines.push(format!("root_hex={}", hex_encode(&shared.root_bytes)));
-        lines.push(format!("root={}", one_line(&shared.root.to_string_lossy())));
-        lines.push(format!(
-            "base_files={}",
-            engine.base.as_ref().map(|index| index.file_count()).unwrap_or(0)
-        ));
-        lines.push(format!(
-            "base_segments={}",
-            engine.base.as_ref().map(|index| index.segment_count()).unwrap_or(0)
-        ));
-        lines.push(format!(
-            "base_bytes={}",
-            engine.base.as_ref().map(|index| index.index_bytes()).unwrap_or(0)
-        ));
+        let root_hex: Vec<String> = engine
+            .roots
+            .iter()
+            .map(|root| hex_encode(&root.root_bytes))
+            .collect();
+        let root_text: Vec<String> = engine
+            .roots
+            .iter()
+            .map(|root| one_line(&root.root.to_string_lossy()))
+            .collect();
+        let total_files: usize = engine
+            .roots
+            .iter()
+            .map(|root| root.base.as_ref().map(|index| index.file_count()).unwrap_or(0))
+            .sum();
+        let total_segments: usize = engine
+            .roots
+            .iter()
+            .map(|root| root.base.as_ref().map(|index| index.segment_count()).unwrap_or(0))
+            .sum();
+        let total_bytes: u64 = engine
+            .roots
+            .iter()
+            .map(|root| root.base.as_ref().map(|index| index.index_bytes()).unwrap_or(0))
+            .sum();
+        let base_paths: Vec<String> = engine
+            .roots
+            .iter()
+            .filter_map(|root| root.base_path.as_ref())
+            .map(|path| one_line(&path.to_string_lossy()))
+            .collect();
+        lines.push(format!("roots={}", engine.roots.len()));
+        lines.push(format!("root_hex={}", root_hex.join(",")));
+        lines.push(format!("root={}", root_text.join(",")));
+        lines.push(format!("base_files={}", total_files));
+        lines.push(format!("base_segments={}", total_segments));
+        lines.push(format!("base_bytes={}", total_bytes));
         lines.push(format!(
             "base_path={}",
-            engine
-                .base_path
-                .as_ref()
-                .map(|path| one_line(&path.to_string_lossy()))
-                .unwrap_or_else(|| "-".to_string())
+            if base_paths.is_empty() { "-".to_string() } else { base_paths.join(",") }
         ));
+        for (index, root) in engine.roots.iter().enumerate() {
+            lines.push(format!(
+                "root[{}].path={}",
+                index,
+                one_line(&root.root.to_string_lossy())
+            ));
+            lines.push(format!(
+                "root[{}].base_files={}",
+                index,
+                root.base.as_ref().map(|value| value.file_count()).unwrap_or(0)
+            ));
+            lines.push(format!(
+                "root[{}].base_segments={}",
+                index,
+                root.base.as_ref().map(|value| value.segment_count()).unwrap_or(0)
+            ));
+            lines.push(format!(
+                "root[{}].base_path={}",
+                index,
+                root.base_path
+                    .as_ref()
+                    .map(|path| one_line(&path.to_string_lossy()))
+                    .unwrap_or_else(|| "-".to_string())
+            ));
+        }
         lines.push(format!("overlay_entries={}", engine.overlay.len()));
         lines.push(format!("overlay_live={}", engine.overlay.live_entries()));
         lines.push(format!("prefix_deletes={}", engine.overlay.prefix_deletes()));
@@ -328,66 +505,83 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
             return Ok(());
         }
         if let Some(unknown) = args.iter().find(|argument| argument.starts_with("--")
-            && !["--root", "--data-dir", "--socket", "--segment-size", "--reindex-threshold",
-                 "--periodic-reindex-secs", "--reconcile-interval-secs"].contains(&argument.as_str())
+            && !["--config", "--root", "--data-dir", "--socket", "--segment-size",
+                 "--reindex-threshold", "--periodic-reindex-secs", "--reconcile-interval-secs"]
+                .contains(&argument.as_str())
             && !argument.contains('='))
         {
             return Err(format!("未知参数 {}\n{}", unknown, USAGE));
         }
 
         let options = parse_options(&args)?;
-        let root = fs::canonicalize(&options.root)
-            .map_err(|error| format!("无法解析 root {}: {}", options.root.display(), error))?;
-        if !root.is_dir() {
-            return Err(format!("root 不是目录: {}", root.display()));
-        }
         fs::create_dir_all(&options.data_dir)
             .map_err(|error| format!("无法创建数据目录 {}: {}", options.data_dir.display(), error))?;
         let data_dir = fs::canonicalize(&options.data_dir)
             .map_err(|error| format!("无法解析数据目录 {}: {}", options.data_dir.display(), error))?;
-        if root == data_dir || root.starts_with(&data_dir) {
-            return Err("root 不能位于数据目录内部（数据目录里有索引文件，会造成自索引）".to_string());
+
+        let mut excludes = options.excludes.clone();
+        for root in &options.roots {
+            if root == &data_dir || root.starts_with(&data_dir) {
+                return Err(format!(
+                    "根目录 {} 不能位于数据目录 {} 内部（会造成自索引）",
+                    root.display(),
+                    data_dir.display()
+                ));
+            }
+            if data_dir.starts_with(root) {
+                // 例如根目录是 $HOME、数据目录在 ~/.local/share/kylin-search。
+                excludes.push(data_dir.clone());
+            }
         }
-        let mut excludes: Vec<PathBuf> = Vec::new();
-        if data_dir.starts_with(&root) {
-            // 默认 root=$HOME、data_dir=~/.local/share/kylin-search 就属于这种情况。
-            excludes.push(data_dir.clone());
-        }
+        excludes.sort();
+        excludes.dedup();
         prepare_socket(&options.socket)?;
 
-        let root_bytes = ksearch::engine::normalize_root_bytes(&root);
+        let root_bytes_list: Vec<Vec<u8>> = options
+            .roots
+            .iter()
+            .map(|root| ksearch::engine::normalize_root_bytes(root))
+            .collect();
         let exclude_bytes: Vec<Vec<u8>> = excludes
             .iter()
             .map(|path| ksearch::engine::normalize_root_bytes(path))
             .collect();
 
-        let (mut watcher, base, base_path, generation, dir_count_for_log) =
-            if let Some(snapshot) = load_latest_snapshot(&data_dir) {
+        let (mut watcher, root_bases, generation, dir_count_for_log) =
+            if let Some(snapshot) = load_latest_snapshot_multi(&options.roots, &excludes, &data_dir) {
                 let generation = snapshot.generation;
                 let dir_count = snapshot.dir_times.len();
                 let mut watcher = Watcher::new(exclude_bytes.clone(), snapshot.dir_times)?;
-                // 先给快照里的目录挂 watch，再对账；对账期间的事件会留在队列里随后处理。
                 watcher.watch_dirs_from_times();
                 eprintln!(
-                    "[ksearchd] reusing snapshot generation={} dirs={}",
-                    generation, dir_count
+                    "[ksearchd] reusing snapshot generation={} roots={} dirs={}",
+                    generation,
+                    options.roots.len(),
+                    dir_count
                 );
-                (watcher, snapshot.base, snapshot.base_path, generation, dir_count)
+                (watcher, snapshot.roots, generation, dir_count)
             } else {
-                // 先挂 watch 再扫描：扫描期间发生的变化留在 inotify 队列里。
                 let mut watcher = Watcher::new(exclude_bytes.clone(), HashMap::new())?;
-                watcher.watch_tree_initial(&root_bytes);
-                eprintln!("[ksearchd] no reusable snapshot; building initial index ...");
-                let snapshot = build_snapshot(&root, &data_dir, 1, options.segment_size, &excludes)?;
+                watcher.watch_trees_initial(&root_bytes_list);
+                eprintln!(
+                    "[ksearchd] no reusable snapshot; building initial index for {} root(s) ...",
+                    options.roots.len()
+                );
+                let snapshot = build_snapshot_multi(
+                    &options.roots,
+                    &excludes,
+                    &data_dir,
+                    1,
+                    options.segment_size,
+                )?;
                 let dir_count = snapshot.dir_times.len();
                 watcher.set_dir_times(snapshot.dir_times);
-                (watcher, snapshot.base, snapshot.base_path, 1, dir_count)
+                (watcher, snapshot.roots, 1, dir_count)
             };
 
-        let engine = Engine::new(root.clone(), base, base_path);
+        let engine = Engine::new(root_bases);
         let shared = Arc::new(Shared {
-            root: root.clone(),
-            root_bytes: ksearch::engine::normalize_root_bytes(&root),
+            roots: options.roots.clone(),
             data_dir: data_dir.clone(),
             segment_size: options.segment_size,
             reindex_threshold: options.reindex_threshold,
@@ -402,23 +596,23 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
             started: Instant::now(),
         });
 
-        // 启动对账：补齐守护进程停机期间（快照复用路径）或扫描期间（首次构建路径）的变化，
-        // 给新目录补挂 watch、摘掉消失目录的 watch。
+        // 启动对账：补齐停机期间或扫描期间的变化，并给新目录补挂 watch。
         let plan = watcher.reconcile_once(&shared);
         {
             let engine = read_engine(&shared);
-            let base_files = engine
-                .base
-                .as_ref()
-                .map(|index| index.file_count())
-                .unwrap_or(0);
-            let base_segments = engine
-                .base
-                .as_ref()
-                .map(|index| index.segment_count())
-                .unwrap_or(0);
+            let base_files: usize = engine
+                .roots
+                .iter()
+                .map(|root| root.base.as_ref().map(|index| index.file_count()).unwrap_or(0))
+                .sum();
+            let base_segments: usize = engine
+                .roots
+                .iter()
+                .map(|root| root.base.as_ref().map(|index| index.segment_count()).unwrap_or(0))
+                .sum();
             eprintln!(
-                "[ksearchd] ready to serve: base_files={} base_segments={} snapshot_dirs={} startup_reconcile(checked={} dirty={} missing={} new_dirs={}) watches={} watch_failures={}",
+                "[ksearchd] ready to serve: roots={} base_files={} base_segments={} snapshot_dirs={} startup_reconcile(checked={} dirty={} missing={} new_dirs={}) watches={} watch_failures={}",
+                engine.roots.len(),
                 base_files,
                 base_segments,
                 dir_count_for_log,
@@ -440,9 +634,14 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
             .map_err(|error| format!("无法监听 {}: {}", options.socket.display(), error))?;
         fs::set_permissions(&options.socket, fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("无法设置 socket 权限: {}", error))?;
+        let root_text: Vec<String> = options
+            .roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
         eprintln!(
-            "[ksearchd] ready: root={} socket={}",
-            root.display(),
+            "[ksearchd] ready: roots=[{}] socket={}",
+            root_text.join(", "),
             options.socket.display()
         );
 

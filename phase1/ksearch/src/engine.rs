@@ -330,34 +330,41 @@ pub enum Op {
     DeletePrefix(Vec<u8>),
 }
 
-pub struct Engine {
+#[derive(Clone)]
+pub struct RootBase {
     pub root: PathBuf,
-    root_bytes: Vec<u8>,
+    pub root_bytes: Vec<u8>,
     pub base: Option<Arc<Index>>,
     pub base_path: Option<PathBuf>,
-    pub overlay: Overlay,
 }
 
-impl Engine {
-    pub fn new(root: PathBuf, base: Option<Arc<Index>>, base_path: Option<PathBuf>) -> Engine {
+impl RootBase {
+    pub fn new(root: PathBuf, base: Option<Arc<Index>>, base_path: Option<PathBuf>) -> RootBase {
         let root_bytes = normalize_root_bytes(&root);
-        Engine {
+        RootBase {
             root,
             root_bytes,
             base,
             base_path,
+        }
+    }
+}
+
+pub struct Engine {
+    pub roots: Vec<RootBase>,
+    pub overlay: Overlay,
+}
+
+impl Engine {
+    pub fn new(roots: Vec<RootBase>) -> Engine {
+        Engine {
+            roots,
             overlay: Overlay::new(),
         }
     }
 
-    fn absolute_from_relative(&self, relative: &[u8]) -> Vec<u8> {
-        if self.root_bytes == b"/" {
-            return relative.to_vec();
-        }
-        let mut out = Vec::with_capacity(self.root_bytes.len() + relative.len());
-        out.extend_from_slice(&self.root_bytes);
-        out.extend_from_slice(relative);
-        out
+    pub fn new_single(root: PathBuf, base: Option<Arc<Index>>, base_path: Option<PathBuf>) -> Engine {
+        Engine::new(vec![RootBase::new(root, base, base_path)])
     }
 
     pub fn apply_ops(&mut self, ops: Vec<Op>) {
@@ -375,6 +382,67 @@ impl Engine {
         }
     }
 
+    fn absolute_in_root(root: &RootBase, relative: &[u8]) -> Vec<u8> {
+        if root.root_bytes == b"/" {
+            return relative.to_vec();
+        }
+        let mut out = Vec::with_capacity(root.root_bytes.len() + relative.len());
+        out.extend_from_slice(&root.root_bytes);
+        out.extend_from_slice(relative);
+        out
+    }
+
+    fn query_root_files(
+        &self,
+        root: &RootBase,
+        pattern: &str,
+        mode: QueryMode,
+        limit: usize,
+        threads: usize,
+    ) -> Result<Vec<QueryHit>, String> {
+        let base = match &root.base {
+            Some(value) => value,
+            None => return Ok(Vec::new()),
+        };
+        let mut hits: Vec<QueryHit> = Vec::new();
+        // base 的结果可能被覆盖层的删除/更新挡住，取回来的候选不够 limit 就扩大 fetch 上限重试。
+        let cap = base.file_count().max(limit);
+        let mut fetch = limit
+            .saturating_add(self.overlay.len())
+            .saturating_add(1)
+            .min(cap)
+            .max(limit.min(cap));
+        loop {
+            let result = base.query(pattern, mode, fetch, threads)?;
+            let returned = result.hits.len();
+            hits.clear();
+            for hit in result.hits {
+                let relative = base.hit_path_bytes(hit);
+                let absolute = Self::absolute_in_root(root, &relative);
+                if self.overlay.shadows(&absolute) {
+                    continue;
+                }
+                hits.push(QueryHit {
+                    path: absolute,
+                    size: base.file_size(hit.segment as usize, hit.id as usize),
+                    mtime_ns: base.file_mtime_ns(hit.segment as usize, hit.id as usize),
+                    from_delta: false,
+                    is_dir: false,
+                });
+            }
+            if hits.len() >= limit || returned < fetch || fetch >= cap {
+                break;
+            }
+            let next = fetch.saturating_mul(4).max(fetch.saturating_add(1)).min(cap);
+            if next == fetch {
+                break;
+            }
+            fetch = next;
+        }
+        Ok(hits)
+    }
+
+    /// 旧的文件名快速查询，返回所有根里的文件结果。
     pub fn query(
         &self,
         pattern: &str,
@@ -387,45 +455,9 @@ impl Engine {
         }
         let folded = fold_bytes(pattern.as_bytes());
         let mut hits: Vec<QueryHit> = Vec::new();
-
-        if let Some(base) = &self.base {
-            // base 的结果可能被覆盖层的删除/更新挡住（尤其是一个目录前缀删除可以挡住很多条），
-            // 取回来的候选不够 limit 就扩大 fetch 上限重试，直到够数或 base 已经取尽。
-            let cap = base.file_count().max(limit);
-            let mut fetch = limit
-                .saturating_add(self.overlay.len())
-                .saturating_add(1)
-                .min(cap)
-                .max(limit.min(cap));
-            loop {
-                let result = base.query(pattern, mode, fetch, threads)?;
-                let returned = result.hits.len();
-                hits.clear();
-                for hit in result.hits {
-                    let relative = base.hit_path_bytes(hit);
-                    let absolute = self.absolute_from_relative(&relative);
-                    if self.overlay.shadows(&absolute) {
-                        continue;
-                    }
-                    hits.push(QueryHit {
-                        path: absolute,
-                        size: base.file_size(hit.segment as usize, hit.id as usize),
-                        mtime_ns: base.file_mtime_ns(hit.segment as usize, hit.id as usize),
-                        from_delta: false,
-                        is_dir: false,
-                    });
-                }
-                if hits.len() >= limit || returned < fetch || fetch >= cap {
-                    break;
-                }
-                let next = fetch.saturating_mul(4).max(fetch.saturating_add(1)).min(cap);
-                if next == fetch {
-                    break;
-                }
-                fetch = next;
-            }
+        for root in &self.roots {
+            hits.extend(self.query_root_files(root, pattern, mode, limit, threads)?);
         }
-
         for (path, entry) in &self.overlay.entries {
             if let Some(meta) = entry.meta {
                 if entry.kind != EntryKind::File {
@@ -442,7 +474,6 @@ impl Engine {
                 }
             }
         }
-
         hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         hits.truncate(limit);
         Ok(hits)
@@ -467,40 +498,59 @@ impl Engine {
 
     fn search_simple(&self, literal: &str, limit: usize, threads: usize) -> Vec<QueryHit> {
         let folded = fold_bytes(literal.as_bytes());
-        let file_hits = self
-            .query(literal, QueryMode::Auto, limit, threads)
-            .unwrap_or_default();
+        let mut file_hits: Vec<QueryHit> = Vec::new();
         let mut dir_hits: Vec<QueryHit> = Vec::new();
 
-        if let Some(base) = &self.base {
-            base.for_each_directory(|parent, name| {
-                if dir_hits.len() >= limit {
-                    return false;
-                }
-                if !contains_folded(name, &folded) {
-                    return true;
-                }
-                let relative = join_child(parent, name);
-                let absolute = self.absolute_from_relative(&relative);
-                if self.overlay.shadows(&absolute) {
-                    return true;
-                }
-                dir_hits.push(QueryHit {
-                    path: absolute,
-                    size: 0,
-                    mtime_ns: 0,
-                    from_delta: false,
-                    is_dir: true,
+        for root in &self.roots {
+            file_hits.extend(
+                self.query_root_files(root, literal, QueryMode::Auto, limit, threads)
+                    .unwrap_or_default(),
+            );
+            if let Some(base) = &root.base {
+                let start = dir_hits.len();
+                base.for_each_directory(|parent, name| {
+                    if dir_hits.len() - start >= limit {
+                        return false;
+                    }
+                    if !contains_folded(name, &folded) {
+                        return true;
+                    }
+                    let relative = join_child(parent, name);
+                    let absolute = Self::absolute_in_root(root, &relative);
+                    if self.overlay.shadows(&absolute) {
+                        return true;
+                    }
+                    dir_hits.push(QueryHit {
+                        path: absolute,
+                        size: 0,
+                        mtime_ns: 0,
+                        from_delta: false,
+                        is_dir: true,
+                    });
+                    true
                 });
-                true
-            });
-        }
-        for (path, entry) in &self.overlay.entries {
-            if dir_hits.len() >= limit {
-                break;
             }
-            if entry.kind == EntryKind::Dir
-                && entry.meta.is_some()
+        }
+
+        let mut overlay_files = 0usize;
+        let mut overlay_dirs = 0usize;
+        for (path, entry) in &self.overlay.entries {
+            let meta = match entry.meta {
+                Some(value) => value,
+                None => continue,
+            };
+            if entry.kind == EntryKind::File {
+                if overlay_files < limit && self.overlay.matches(path, &folded, QueryMode::Auto) {
+                    file_hits.push(QueryHit {
+                        path: path.clone(),
+                        size: meta.size,
+                        mtime_ns: meta.mtime_ns,
+                        from_delta: true,
+                        is_dir: false,
+                    });
+                    overlay_files += 1;
+                }
+            } else if overlay_dirs < limit
                 && self.overlay.matches(path, &folded, QueryMode::Auto)
             {
                 dir_hits.push(QueryHit {
@@ -510,6 +560,7 @@ impl Engine {
                     from_delta: true,
                     is_dir: true,
                 });
+                overlay_dirs += 1;
             }
         }
 
@@ -521,15 +572,20 @@ impl Engine {
         let mut file_hits: Vec<QueryHit> = Vec::new();
         let mut dir_hits: Vec<QueryHit> = Vec::new();
 
-        if let Some(base) = &self.base {
+        for root in &self.roots {
+            let base = match &root.base {
+                Some(value) => value,
+                None => continue,
+            };
             if want_files {
+                let start = file_hits.len();
                 base.for_each_file(|entry| {
-                    if file_hits.len() >= limit {
+                    if file_hits.len() - start >= limit {
                         return false;
                     }
                     if query::evaluate(expr, entry.name, entry.parent_path, false, entry.size, entry.mtime_ns) {
                         let relative = join_child(entry.parent_path, entry.name);
-                        let absolute = self.absolute_from_relative(&relative);
+                        let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
                             file_hits.push(QueryHit {
                                 path: absolute,
@@ -544,13 +600,14 @@ impl Engine {
                 });
             }
             if want_dirs {
+                let start = dir_hits.len();
                 base.for_each_dir_entry(|entry| {
-                    if dir_hits.len() >= limit {
+                    if dir_hits.len() - start >= limit {
                         return false;
                     }
                     if query::evaluate(expr, entry.name, entry.parent_path, true, 0, 0) {
                         let relative = join_child(entry.parent_path, entry.name);
-                        let absolute = self.absolute_from_relative(&relative);
+                        let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
                             dir_hits.push(QueryHit {
                                 path: absolute,
@@ -566,15 +623,19 @@ impl Engine {
             }
         }
 
+        let mut overlay_files = 0usize;
+        let mut overlay_dirs = 0usize;
         for (path, entry) in &self.overlay.entries {
             let meta = match entry.meta {
                 Some(value) => value,
                 None => continue,
             };
             let is_dir = entry.kind == EntryKind::Dir;
-            if (is_dir && (!want_dirs || dir_hits.len() >= limit))
-                || (!is_dir && (!want_files || file_hits.len() >= limit))
-            {
+            if is_dir {
+                if !want_dirs || overlay_dirs >= limit {
+                    continue;
+                }
+            } else if !want_files || overlay_files >= limit {
                 continue;
             }
             if let Some((parent, name)) = split_parent_name(path) {
@@ -588,14 +649,25 @@ impl Engine {
                     };
                     if is_dir {
                         dir_hits.push(hit);
+                        overlay_dirs += 1;
                     } else {
                         file_hits.push(hit);
+                        overlay_files += 1;
                     }
                 }
             }
         }
 
         merge_hits(file_hits, dir_hits, limit)
+    }
+
+    /// 对目录时间表做一轮对账，返回需要应用的覆盖层操作。
+    pub fn plan_reconcile(
+        &self,
+        dirs: &mut HashMap<Vec<u8>, DirTimes>,
+        excludes: &[Vec<u8>],
+    ) -> ReconcilePlan {
+        reconcile_plan_for(&self.roots, &self.overlay, dirs, excludes)
     }
 }
 
@@ -681,17 +753,18 @@ fn scan_new_tree(
     }
 }
 
-/// 目录 mtime 对账的核心：
-///   - 对已知目录逐个 stat，时间没变就跳过；
-///   - 时间变了的目录重新 readdir，与“基础快照里的直接子文件 + 覆盖层里该目录的已知名字”
-///     做差集，产出 Upsert/Delete；
-///   - 消失的目录产出前缀删除并移出目录表；
-///   - readdir 里新出现的目录递归扫描并加入目录表。
-///
-/// 它不依赖 inotify，也不持有锁，可以在普通单元测试里直接驱动。
-pub fn reconcile_plan(
-    root_bytes: &[u8],
-    base: Option<&Index>,
+fn root_relative_for(roots: &[RootBase], absolute: &[u8]) -> Option<(usize, Vec<u8>)> {
+    for (index, root) in roots.iter().enumerate() {
+        if let Some(relative) = relative_to_root(&root.root_bytes, absolute) {
+            return Some((index, relative));
+        }
+    }
+    None
+}
+
+/// 多根目录版本的目录 mtime 对账核心。
+fn reconcile_plan_for(
+    roots: &[RootBase],
     overlay: &Overlay,
     dirs: &mut HashMap<Vec<u8>, DirTimes>,
     excludes: &[Vec<u8>],
@@ -743,16 +816,24 @@ pub fn reconcile_plan(
     }
     plan.dirty_dirs = dirty.len();
 
-    let mut wanted_relative: HashSet<Vec<u8>> = HashSet::new();
+    let mut wanted_per_root: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); roots.len()];
     for (directory, _) in &dirty {
-        if let Some(relative) = relative_to_root(root_bytes, directory) {
-            wanted_relative.insert(relative);
+        if let Some((root_index, relative)) = root_relative_for(roots, directory) {
+            if roots[root_index].base.is_some() {
+                wanted_per_root[root_index].insert(relative);
+            }
         }
     }
-    let base_children = match base {
-        Some(index) if !wanted_relative.is_empty() => index.children_for_directories(&wanted_relative),
-        _ => HashMap::new(),
-    };
+    let base_children: Vec<HashMap<Vec<u8>, Vec<Vec<u8>>>> = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| match &root.base {
+            Some(base) if !wanted_per_root[index].is_empty() => {
+                base.children_for_directories(&wanted_per_root[index])
+            }
+            _ => HashMap::new(),
+        })
+        .collect();
 
     for (directory, new_times) in dirty {
         let path = bytes_to_path(&directory);
@@ -786,8 +867,8 @@ pub fn reconcile_plan(
 
         let mut known: HashSet<Vec<u8>> = HashSet::new();
         if !overlay.dir_children_shadowed(&directory) {
-            if let Some(relative) = relative_to_root(root_bytes, &directory) {
-                if let Some(names) = base_children.get(&relative) {
+            if let Some((root_index, relative)) = root_relative_for(roots, &directory) {
+                if let Some(names) = base_children[root_index].get(&relative) {
                     for name in names {
                         known.insert(name.clone());
                     }
@@ -801,7 +882,6 @@ pub fn reconcile_plan(
         for (name, meta) in &current_files {
             let child_path = join_child(&directory, name);
             // 基础快照里已经有、覆盖层也没动过的文件不需要重复写进增量层。
-            // 只有新名字、或覆盖层里已有记录（可能被删除过、需要复活/刷新）才 upsert。
             if !known.contains(name) || overlay.entries.contains_key(&child_path) {
                 plan.ops.push(Op::Upsert(child_path, *meta));
             }
@@ -810,7 +890,6 @@ pub fn reconcile_plan(
         for name in &current_dirs {
             let child = join_child(&directory, name);
             if !dirs.contains_key(&child) {
-                // 同名路径上原来是文件的话，需要把它从结果里盖掉
                 plan.ops.push(Op::Delete(child.clone()));
                 scan_new_tree(&child, dirs, &mut plan.ops, &mut plan.new_dirs, excludes);
             }
@@ -828,8 +907,7 @@ pub fn reconcile_plan(
 }
 
 pub struct Shared {
-    pub root: PathBuf,
-    pub root_bytes: Vec<u8>,
+    pub roots: Vec<PathBuf>,
     pub data_dir: PathBuf,
     pub segment_size: usize,
     pub reindex_threshold: usize,
@@ -844,30 +922,26 @@ pub struct Shared {
     pub started: Instant,
 }
 
-pub fn build_base(
+fn build_root_base(
     root: &Path,
-    data_dir: &Path,
-    generation: u64,
+    final_path: &Path,
     segment_size: usize,
     excludes: &[PathBuf],
-) -> Result<(Option<Arc<Index>>, Option<PathBuf>), String> {
-    let temp_path = data_dir.join(format!("base-{}.kidx.tmp", generation));
-    let final_path = data_dir.join(format!("base-{}.kidx", generation));
-    if temp_path.exists() {
-        let _ = fs::remove_file(&temp_path);
-    }
+) -> Result<Option<Arc<Index>>, String> {
+    let temp_path = PathBuf::from(format!("{}.tmp", final_path.display()));
+    let _ = fs::remove_file(&temp_path);
     match build_index_excluding(root, &temp_path, segment_size, excludes) {
-        Ok(_summary) => {
-            fs::rename(&temp_path, &final_path).map_err(|error| {
+        Ok(_) => {
+            fs::rename(&temp_path, final_path).map_err(|error| {
                 let _ = fs::remove_file(&temp_path);
                 format!("重命名基础索引失败: {}", error)
             })?;
-            let index = Index::open_with(&final_path, true)?;
-            Ok((Some(Arc::new(index)), Some(final_path)))
+            let index = Index::open_with(final_path, true)?;
+            Ok(Some(Arc::new(index)))
         }
         Err(error) if error.contains("没有找到普通文件") => {
             let _ = fs::remove_file(&temp_path);
-            Ok((None, None))
+            Ok(None)
         }
         Err(error) => {
             let _ = fs::remove_file(&temp_path);
@@ -876,25 +950,88 @@ pub fn build_base(
     }
 }
 
+fn root_file_stem(generation: u64, index: usize, root_count: usize) -> String {
+    if root_count == 1 {
+        generation.to_string()
+    } else {
+        format!("{}-{}", generation, index)
+    }
+}
+
+fn snapshot_meta_text(roots: &[PathBuf], excludes: &[PathBuf]) -> String {
+    use crate::protocol::hex_encode;
+    let mut text = String::from("KSSNAP 1\n");
+    for root in roots {
+        text.push_str("root=");
+        text.push_str(&hex_encode(&normalize_root_bytes(root)));
+        text.push('\n');
+    }
+    let mut excluded: Vec<Vec<u8>> = excludes.iter().map(|path| normalize_root_bytes(path)).collect();
+    excluded.sort();
+    for path in excluded {
+        text.push_str("exclude=");
+        text.push_str(&hex_encode(&path));
+        text.push('\n');
+    }
+    text
+}
+
+fn snapshot_meta_matches(text: &str, roots: &[PathBuf], excludes: &[PathBuf]) -> bool {
+    use crate::protocol::hex_decode;
+    let mut lines = text.lines();
+    if lines.next() != Some("KSSNAP 1") {
+        return false;
+    }
+    let mut meta_roots: Vec<Vec<u8>> = Vec::new();
+    let mut meta_excludes: Vec<Vec<u8>> = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("root=") {
+            match hex_decode(rest) {
+                Ok(value) => meta_roots.push(value),
+                Err(_) => return false,
+            }
+        } else if let Some(rest) = line.strip_prefix("exclude=") {
+            match hex_decode(rest) {
+                Ok(value) => meta_excludes.push(value),
+                Err(_) => return false,
+            }
+        }
+    }
+    let expected_roots: Vec<Vec<u8>> = roots.iter().map(|path| normalize_root_bytes(path)).collect();
+    let mut expected_excludes: Vec<Vec<u8>> = excludes.iter().map(|path| normalize_root_bytes(path)).collect();
+    expected_excludes.sort();
+    meta_excludes.sort();
+    meta_roots == expected_roots && meta_excludes == expected_excludes
+}
+
 pub struct Snapshot {
     pub generation: u64,
-    pub base: Option<Arc<Index>>,
-    pub base_path: Option<PathBuf>,
+    pub roots: Vec<RootBase>,
     pub dir_times: HashMap<Vec<u8>, DirTimes>,
-    pub dirs_path: PathBuf,
+    pub meta_path: PathBuf,
 }
 
 fn snapshot_file_generation(name: &str) -> Option<u64> {
-    let rest = if let Some(value) = name.strip_prefix("base-") {
-        value.strip_suffix(".kidx").or_else(|| value.strip_suffix(".kidx.tmp"))?
+    let rest = if let Some(value) = name.strip_prefix("snapshot-") {
+        value
+            .strip_suffix(".meta")
+            .or_else(|| value.strip_suffix(".meta.tmp"))?
+    } else if let Some(value) = name.strip_prefix("base-") {
+        value
+            .strip_suffix(".kidx")
+            .or_else(|| value.strip_suffix(".kidx.tmp"))?
     } else if let Some(value) = name.strip_prefix("dirs-") {
-        value.strip_suffix(".state").or_else(|| value.strip_suffix(".state.tmp"))?
+        value
+            .strip_suffix(".state")
+            .or_else(|| value.strip_suffix(".state.tmp"))?
     } else if let Some(value) = name.strip_prefix("empty-") {
-        value.strip_suffix(".marker")?
+        value
+            .strip_suffix(".marker")
+            .or_else(|| value.strip_suffix(".marker.tmp"))?
     } else {
         return None;
     };
-    rest.parse::<u64>().ok()
+    rest.split('-').next()?.parse::<u64>().ok()
 }
 
 pub fn cleanup_snapshots(data_dir: &Path, keep_generation: Option<u64>) {
@@ -910,6 +1047,73 @@ pub fn cleanup_snapshots(data_dir: &Path, keep_generation: Option<u64>) {
     }
 }
 
+pub fn build_snapshot_multi(
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+    data_dir: &Path,
+    generation: u64,
+    segment_size: usize,
+) -> Result<Snapshot, String> {
+    if roots.is_empty() {
+        return Err("至少需要一个根目录".to_string());
+    }
+    let meta_path = data_dir.join(format!("snapshot-{}.meta", generation));
+    let mut root_bases: Vec<RootBase> = Vec::new();
+    let mut dir_times: HashMap<Vec<u8>, DirTimes> = HashMap::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+
+    let result = (|| -> Result<(), String> {
+        for (index, root) in roots.iter().enumerate() {
+            let stem = root_file_stem(generation, index, roots.len());
+            let dirs_path = data_dir.join(format!("dirs-{}.state", stem));
+            let times = build_dir_state(root, &dirs_path, excludes)?;
+            created.push(dirs_path);
+            dir_times.extend(times);
+
+            let base_path = data_dir.join(format!("base-{}.kidx", stem));
+            let base = build_root_base(root, &base_path, segment_size, excludes)?;
+            let base_path_opt = if base.is_some() {
+                created.push(base_path.clone());
+                Some(base_path)
+            } else {
+                let marker = data_dir.join(format!("empty-{}.marker", stem));
+                fs::write(&marker, b"empty\n")
+                    .map_err(|error| format!("无法写入空快照标记: {}", error))?;
+                created.push(marker);
+                None
+            };
+            root_bases.push(RootBase {
+                root: root.clone(),
+                root_bytes: normalize_root_bytes(root),
+                base,
+                base_path: base_path_opt,
+            });
+        }
+        let meta_text = snapshot_meta_text(roots, excludes);
+        let meta_temp = data_dir.join(format!("snapshot-{}.meta.tmp", generation));
+        fs::write(&meta_temp, meta_text)
+            .map_err(|error| format!("无法写入快照元数据: {}", error))?;
+        fs::rename(&meta_temp, &meta_path)
+            .map_err(|error| format!("无法替换快照元数据: {}", error))?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(&meta_path);
+        return Err(error);
+    }
+
+    Ok(Snapshot {
+        generation,
+        roots: root_bases,
+        dir_times,
+        meta_path,
+    })
+}
+
 pub fn build_snapshot(
     root: &Path,
     data_dir: &Path,
@@ -917,45 +1121,25 @@ pub fn build_snapshot(
     segment_size: usize,
     excludes: &[PathBuf],
 ) -> Result<Snapshot, String> {
-    let dirs_path = data_dir.join(format!("dirs-{}.state", generation));
-    let base_path = data_dir.join(format!("base-{}.kidx", generation));
-    let empty_marker = data_dir.join(format!("empty-{}.marker", generation));
-    let _ = fs::remove_file(&dirs_path);
-    let _ = fs::remove_file(&base_path);
-    let _ = fs::remove_file(&empty_marker);
-
-    // 先采集目录时间，再做基础快照扫描。时间先取意味着之后发生的任何变化都会让
-    // 目录 mtime/ctime 与记录不同，下一次对账必然能发现；反过来先扫描后取时间可能漏掉变化。
-    let dir_times = build_dir_state(root, &dirs_path, excludes)?;
-    match build_base(root, data_dir, generation, segment_size, excludes) {
-        Ok((base, base_path_opt)) => {
-            if base.is_none() {
-                if let Err(error) = fs::write(&empty_marker, b"empty\n") {
-                    let _ = fs::remove_file(&dirs_path);
-                    return Err(format!("无法写入空快照标记: {}", error));
-                }
-            }
-            Ok(Snapshot {
-                generation,
-                base,
-                base_path: base_path_opt,
-                dir_times,
-                dirs_path,
-            })
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&dirs_path);
-            Err(error)
-        }
-    }
+    build_snapshot_multi(
+        &[root.to_path_buf()],
+        excludes,
+        data_dir,
+        generation,
+        segment_size,
+    )
 }
 
-pub fn load_latest_snapshot(data_dir: &Path) -> Option<Snapshot> {
+pub fn load_latest_snapshot_multi(
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+    data_dir: &Path,
+) -> Option<Snapshot> {
     let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(data_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("dirs-").and_then(|value| value.strip_suffix(".state")) {
+            if let Some(rest) = name.strip_prefix("snapshot-").and_then(|value| value.strip_suffix(".meta")) {
                 if let Ok(generation) = rest.parse::<u64>() {
                     candidates.push((generation, entry.path()));
                 }
@@ -963,30 +1147,60 @@ pub fn load_latest_snapshot(data_dir: &Path) -> Option<Snapshot> {
         }
     }
     candidates.sort_by(|left, right| right.0.cmp(&left.0));
-    for (generation, dirs_path) in candidates {
-        let dir_times = match load_dir_state(&dirs_path) {
+    for (generation, meta_path) in candidates {
+        let meta_text = match fs::read_to_string(&meta_path) {
             Ok(value) => value,
             Err(_) => continue,
         };
-        let base_path = data_dir.join(format!("base-{}.kidx", generation));
-        let empty_marker = data_dir.join(format!("empty-{}.marker", generation));
-        let (base, base_path_opt) = if base_path.exists() {
-            match Index::open_with(&base_path, true) {
-                Ok(index) => (Some(Arc::new(index)), Some(base_path)),
-                Err(_) => continue,
-            }
-        } else if empty_marker.exists() {
-            (None, None)
-        } else {
+        if !snapshot_meta_matches(&meta_text, roots, excludes) {
             continue;
-        };
+        }
+        let mut root_bases: Vec<RootBase> = Vec::new();
+        let mut dir_times: HashMap<Vec<u8>, DirTimes> = HashMap::new();
+        let mut valid = true;
+        for (index, root) in roots.iter().enumerate() {
+            let stem = root_file_stem(generation, index, roots.len());
+            let dirs_path = data_dir.join(format!("dirs-{}.state", stem));
+            let times = match load_dir_state(&dirs_path) {
+                Ok(value) => value,
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            };
+            dir_times.extend(times);
+            let base_path = data_dir.join(format!("base-{}.kidx", stem));
+            let marker = data_dir.join(format!("empty-{}.marker", stem));
+            let (base, base_path_opt) = if base_path.exists() {
+                match Index::open_with(&base_path, true) {
+                    Ok(index) => (Some(Arc::new(index)), Some(base_path)),
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            } else if marker.exists() {
+                (None, None)
+            } else {
+                valid = false;
+                break;
+            };
+            root_bases.push(RootBase {
+                root: root.clone(),
+                root_bytes: normalize_root_bytes(root),
+                base,
+                base_path: base_path_opt,
+            });
+        }
+        if !valid {
+            continue;
+        }
         cleanup_snapshots(data_dir, Some(generation));
         return Some(Snapshot {
             generation,
-            base,
-            base_path: base_path_opt,
+            roots: root_bases,
             dir_times,
-            dirs_path,
+            meta_path,
         });
     }
     cleanup_snapshots(data_dir, None);
@@ -1023,24 +1237,27 @@ fn rebuild(shared: &Arc<Shared>) -> Result<(), String> {
     // 新快照会读到它们的最新结果；扫描期间的新事件 seq > cutoff，必须保留。
     let cutoff = read_engine(shared).overlay.seq();
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let snapshot = build_snapshot(
-        &shared.root,
+    let snapshot = build_snapshot_multi(
+        &shared.roots,
+        &shared.excludes,
         &shared.data_dir,
         generation,
         shared.segment_size,
-        &shared.excludes,
     )?;
 
-    let old_path = {
+    let old_paths = {
         let mut engine = write_engine(shared);
-        let old = engine.base_path.take();
-        engine.base = snapshot.base;
-        engine.base_path = snapshot.base_path;
+        let old = engine
+            .roots
+            .iter()
+            .filter_map(|root| root.base_path.clone())
+            .collect::<Vec<PathBuf>>();
+        engine.roots = snapshot.roots;
         engine.overlay.prune(cutoff);
         old
     };
     cleanup_snapshots(&shared.data_dir, Some(generation));
-    if let Some(path) = old_path {
+    for path in old_paths {
         let _ = fs::remove_file(path);
     }
     Ok(())
@@ -1089,9 +1306,9 @@ mod tests {
         let data = temp.join("data");
         fs::create_dir_all(&data).unwrap();
 
-        let (base, base_path) = build_base(&root, &data, 1, 100000, &[]).unwrap();
-        assert!(base.is_some());
-        let mut engine = Engine::new(root.clone(), base, base_path);
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        assert!(snapshot.roots[0].base.is_some());
+        let mut engine = Engine::new(snapshot.roots);
 
         let hits = engine.query("old", QueryMode::Auto, 10, 1).unwrap();
         assert_eq!(hits.len(), 1);
@@ -1155,7 +1372,7 @@ mod tests {
         let data = temp.join("data");
         fs::create_dir_all(&data).unwrap();
         let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
-        assert!(snapshot.base.is_some());
+        assert!(snapshot.roots[0].base.is_some());
 
         // 模拟守护进程停机期间发生的文件和目录变化，不产生任何 inotify 事件。
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1166,16 +1383,10 @@ mod tests {
         make_file(&root.join("sub").join("subnew.txt"), b"s");
         fs::rename(root.join("olddir"), root.join("renameddir")).unwrap();
 
-        let mut engine = Engine::new(root.clone(), snapshot.base, snapshot.base_path);
+        let mut engine = Engine::new(snapshot.roots);
         let mut dirs = snapshot.dir_times;
         let root_bytes = normalize_root_bytes(&root);
-        let plan = reconcile_plan(
-            &root_bytes,
-            engine.base.as_deref(),
-            &engine.overlay,
-            &mut dirs,
-            &[],
-        );
+        let plan = engine.plan_reconcile(&mut dirs, &[]);
         assert!(plan.dirty_dirs >= 2);
         assert!(plan.removed_dirs.contains(&join_child(&root_bytes, b"olddir")));
         assert!(plan.new_dirs.contains(&join_child(&root_bytes, b"renameddir")));
@@ -1212,13 +1423,14 @@ mod tests {
 
         let built = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
         assert_eq!(built.generation, 1);
-        assert_eq!(built.base.as_ref().unwrap().file_count(), 2);
+        assert_eq!(built.roots[0].base.as_ref().unwrap().file_count(), 2);
         assert!(built.dir_times.contains_key(&normalize_root_bytes(&root)));
         drop(built);
 
-        let loaded = load_latest_snapshot(&data).expect("应该能加载刚写入的快照");
+        let loaded = load_latest_snapshot_multi(&[root.clone()], &[], &data)
+            .expect("应该能加载刚写入的快照");
         assert_eq!(loaded.generation, 1);
-        assert_eq!(loaded.base.as_ref().unwrap().file_count(), 2);
+        assert_eq!(loaded.roots[0].base.as_ref().unwrap().file_count(), 2);
         assert!(loaded.dir_times.contains_key(&join_child(&normalize_root_bytes(&root), b"sub")));
 
         // 空目录也能形成可复用的快照
@@ -1227,9 +1439,10 @@ mod tests {
         let empty_data = temp.join("empty-data");
         fs::create_dir_all(&empty_data).unwrap();
         let empty_snapshot = build_snapshot(&empty_root, &empty_data, 1, 100000, &[]).unwrap();
-        assert!(empty_snapshot.base.is_none());
-        let loaded_empty = load_latest_snapshot(&empty_data).expect("空目录快照应可加载");
-        assert!(loaded_empty.base.is_none());
+        assert!(empty_snapshot.roots[0].base.is_none());
+        let loaded_empty = load_latest_snapshot_multi(&[empty_root.clone()], &[], &empty_data)
+            .expect("空目录快照应可加载");
+        assert!(loaded_empty.roots[0].base.is_none());
 
         fs::remove_dir_all(&temp).unwrap();
     }
@@ -1249,7 +1462,7 @@ mod tests {
         let data = temp.join("data");
         fs::create_dir_all(&data).unwrap();
         let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
-        let mut engine = Engine::new(root.clone(), snapshot.base, snapshot.base_path);
+        let mut engine = Engine::new(snapshot.roots);
 
         let hits = engine.search("报告", 10, 1).unwrap();
         assert_eq!(hits.len(), 3);
@@ -1304,7 +1517,7 @@ mod tests {
         let data = temp.join("data");
         fs::create_dir_all(&data).unwrap();
         let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
-        let engine = Engine::new(root.clone(), snapshot.base, snapshot.base_path);
+        let engine = Engine::new(snapshot.roots);
 
         let hits = engine.search("项目 | 无关词", 2, 1).unwrap();
         assert_eq!(hits.len(), 2);

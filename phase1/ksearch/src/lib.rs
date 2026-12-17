@@ -1,3 +1,4 @@
+pub mod config;
 pub mod dirstate;
 pub mod engine;
 pub mod index;
