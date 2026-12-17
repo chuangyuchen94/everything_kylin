@@ -80,6 +80,7 @@ printf 'x' > "$ROOT/sub/项目报告.docx"
 printf 'x' > "$ROOT/notes.txt"
 printf 'x' > "$ROOT/ÄPFEL.txt"
 printf 'x' > "$ROOT/报告文件夹/inside.txt"
+printf 'x' > "$ROOT/ＡＢＣ１２３.txt"
 dd if=/dev/zero of="$ROOT/big.pdf" bs=1024 count=4 status=none
 
 "$DAEMON" --root "$ROOT" --data-dir "$DATA" --socket "$SOCK" \
@@ -99,7 +100,19 @@ search_has "ÄPFEL.txt" "äpfel" || fail "Unicode 小写折叠失败"
 search_has "big.pdf" "size:>1k ext:pdf" || fail "size 过滤失败"
 search_lacks "notes.txt" "size:>1k ext:pdf" || fail "size 过滤没有排除小文件"
 search_has "inside.txt" "path:报告文件夹" || fail "path 过滤失败"
-echo "PASS 查询语法、过滤和 Unicode 折叠"
+search_has "ＡＢＣ１２３.txt" "abc123" || fail "NFKC 全角/半角匹配失败"
+
+# 正则
+regex_hits="$(search 'regex:"^报告.*\.pdf$" type:file' --limit 10)"
+echo "$regex_hits" | grep -Fq "报告.pdf" || fail "正则查询没有命中 报告.pdf"
+if echo "$regex_hits" | grep -Fq "项目报告.docx"; then
+    fail "正则查询错误命中 docx"
+fi
+
+# 排序：big.pdf 是逻辑大小最大的文件，应排在第一个
+first_sorted="$(search 'type:file sort:size order:desc' --limit 2 | head -n 1)"
+echo "$first_sorted" | grep -Fq "big.pdf" || fail "sort:size order:desc 结果不对: $first_sorted"
+echo "PASS 查询语法、过滤、正则、排序和 Unicode/NFKC"
 
 # 动态新增目录 / 文件应出现在结果里（覆盖层目录）
 mkdir -p "$ROOT/新目录"

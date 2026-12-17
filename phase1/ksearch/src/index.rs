@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"KYLNP2IX";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER_LEN: usize = 104;
 
 // 索引文件头里的四个全局信息段
@@ -256,17 +256,19 @@ fn os_bytes(value: &OsStr) -> Vec<u8> {
     value.to_string_lossy().as_bytes().to_vec()
 }
 
-/// 对有效 UTF-8 做 Unicode 小写折叠（to_lowercase，包含多数非 ASCII 字符）；
-/// 非法 UTF-8 的文件名退回 ASCII 小写，保证仍可索引和查询。
-/// 注意：不做 NFC/NFD 规范化，也不处理 ß→ss 这类完整 casefold 特例。
+/// 对有效 UTF-8 做 NFKC 规范化后小写折叠；非法 UTF-8 的文件名退回 ASCII 小写。
+/// NFKC 能统一全角/半角、组合字符分解形式（如 café 的 NFC/NFD）。
+/// 注意：仍不处理 ß→ss 这类完整 casefold 特例。
 pub(crate) fn fold_bytes(input: &[u8]) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
     if input.is_ascii() {
         return input.iter().map(|b| b.to_ascii_lowercase()).collect();
     }
     match std::str::from_utf8(input) {
         Ok(text) => {
-            let mut out = String::with_capacity(text.len());
-            for ch in text.chars() {
+            let normalized: String = text.nfkc().collect();
+            let mut out = String::with_capacity(normalized.len());
+            for ch in normalized.chars() {
                 for lower in ch.to_lowercase() {
                     out.push(lower);
                 }
@@ -1561,6 +1563,10 @@ mod tests {
         assert_eq!(fold_bytes("ÄPFEL_Report.TXT".as_bytes()), "äpfel_report.txt".as_bytes());
         assert!(contains_folded("ÄPFEL_Report.TXT".as_bytes(), "äpfel".as_bytes()));
         assert!(contains_folded("Straße.txt".as_bytes(), "straße".as_bytes()));
+        // NFKC：全角字母与半角等价、NFC/NFD 等价
+        assert_eq!(fold_bytes("ＡＢＣ１２３.txt".as_bytes()), "abc123.txt".as_bytes());
+        assert_eq!(fold_bytes("cafe\u{0301}.txt".as_bytes()), "café.txt".as_bytes());
+        assert!(contains_folded("cafe\u{0301}.txt".as_bytes(), "café".as_bytes()));
     }
 
     #[test]

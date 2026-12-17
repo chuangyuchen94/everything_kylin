@@ -4,6 +4,7 @@
 #include "queryworker.h"
 
 #include <QAction>
+#include <algorithm>
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -27,6 +28,8 @@
 #include <QThread>
 #include <QStandardItemModel>
 #include <QStatusBar>
+#include <QStyledItemDelegate>
+#include <QStyleOptionViewItem>
 #include <QTableView>
 #include <QTextStream>
 #include <QTimer>
@@ -35,7 +38,8 @@
 #include <QVBoxLayout>
 
 namespace {
-const int kMaxResults = 100;
+const int kInitialResults = 100;
+const int kMaxResults = 5000;
 
 QString humanSize(qint64 bytes)
 {
@@ -85,6 +89,36 @@ QString desktopExecEscape(QString path)
     path.replace(QLatin1Char('"'), QStringLiteral("\\\""));
     return path;
 }
+
+/// 路径列从右侧截断会丢掉最有区分度的目录尾部，这里改为中间省略，
+/// 同时保留完整路径作为 tooltip。
+class PathElideDelegate : public QStyledItemDelegate {
+public:
+    explicit PathElideDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent) {}
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, index);
+        const QString fullText = opt.text;
+        opt.text.clear();
+        QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
+        if (fullText.isEmpty()) {
+            return;
+        }
+        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget);
+        const QString elided = opt.fontMetrics.elidedText(fullText, Qt::ElideMiddle, textRect.width());
+        painter->save();
+        painter->setClipRect(textRect);
+        painter->setFont(opt.font);
+        painter->setPen(opt.palette.color(
+            (opt.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text));
+        painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elided);
+        painter->restore();
+    }
+};
 }
 
 MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, const GuiStartup &startup, QWidget *parent)
@@ -125,7 +159,7 @@ MainWindow::MainWindow(DaemonClient *client, bool enableHotkey, const GuiStartup
     }
     ensureDaemon();
     if (!m_daemonStarting) {
-        m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条%2").arg(kMaxResults).arg(hotkeyNote));
+        m_status->setText(QStringLiteral("输入文件名即时搜索，先显示 %1 条，可加载更多%2").arg(kInitialResults).arg(hotkeyNote));
     }
     m_search->setFocus();
 }
@@ -159,13 +193,20 @@ void MainWindow::buildUi()
     m_search->setPlaceholderText(QStringLiteral("输入文件名或查询条件，例如：报告 ext:pdf   项目 | 方案   !草稿"));
     m_search->setToolTip(QStringLiteral(
         "空格=同时满足，|=或者，!=排除，\"短语\"，通配符 * ?\n"
-        "过滤：ext:pdf,docx  type:file,dir  size:>10m  dm:>=2026-01-01  path:work"));
+        "过滤：ext:pdf,docx  type:file,dir  size:>10m  dm:>=2026-01-01  path:work\n"
+        "正则：regex:\"^报告.*\\\\.pdf$\"（含 | ! ( ) 或空格时请加双引号）\n"
+        "排序：sort:name|path|size|dm|type  order:asc|desc"));
     m_search->setClearButtonEnabled(true);
     m_search->setStyleSheet(QStringLiteral("QLineEdit { padding: 8px 10px; font-size: 16px; }"));
+    m_moreButton = new QToolButton(central);
+    m_moreButton->setText(QStringLiteral("加载更多"));
+    m_moreButton->setToolTip(QStringLiteral("把显示上限翻倍（最多 %1 条）").arg(kMaxResults));
+    m_moreButton->setEnabled(false);
     m_menuButton = new QToolButton(central);
     m_menuButton->setText(QStringLiteral("菜单"));
     m_menuButton->setPopupMode(QToolButton::InstantPopup);
     top->addWidget(m_search, 1);
+    top->addWidget(m_moreButton);
     top->addWidget(m_menuButton);
     outer->addLayout(top);
 
@@ -190,6 +231,8 @@ void MainWindow::buildUi()
     m_table->setColumnWidth(3, 150);
     m_table->setColumnWidth(4, 64);
     m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionsClickable(true);
+    m_table->setItemDelegateForColumn(1, new PathElideDelegate(m_table));
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     m_table->setStyleSheet(QStringLiteral(
         "QTableView { border: 1px solid #d0d0d0; }"
@@ -205,6 +248,7 @@ void MainWindow::buildUi()
     m_debounce->setInterval(60);
     connect(m_debounce, &QTimer::timeout, this, &MainWindow::requestQuery);
     connect(m_search, &QLineEdit::textChanged, this, [this]() {
+        m_requestedLimit = kInitialResults;
         if (m_search->text().trimmed().isEmpty()) {
             m_debounce->stop();
             requestQuery();
@@ -216,6 +260,8 @@ void MainWindow::buildUi()
         m_debounce->stop();
         requestQuery();
     });
+    connect(m_moreButton, &QToolButton::clicked, this, &MainWindow::loadMore);
+    connect(m_table->horizontalHeader(), &QHeaderView::sectionClicked, this, &MainWindow::onHeaderClicked);
     connect(m_table, &QTableView::doubleClicked, this, &MainWindow::onDoubleClicked);
     connect(m_table, &QTableView::customContextMenuRequested, this, &MainWindow::onContextMenu);
 }
@@ -271,6 +317,7 @@ void MainWindow::setQueryAndRun(const QString &pattern)
     const QSignalBlocker blocker(m_search);
     m_search->setText(pattern);
     m_debounce->stop();
+    m_requestedLimit = kInitialResults;
     runQuery();
 }
 
@@ -279,6 +326,7 @@ void MainWindow::setQueryAsync(const QString &pattern)
     const QSignalBlocker blocker(m_search);
     m_search->setText(pattern);
     m_debounce->stop();
+    m_requestedLimit = kInitialResults;
     requestQuery();
 }
 
@@ -293,7 +341,8 @@ void MainWindow::runQuery()
     if (pattern.isEmpty()) {
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
-        m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条").arg(kMaxResults));
+        m_status->setText(QStringLiteral("输入文件名即时搜索，先显示 %1 条，可加载更多").arg(kInitialResults));
+        updateMoreButton();
         return;
     }
 
@@ -301,23 +350,32 @@ void MainWindow::runQuery()
     timer.start();
     QVector<SearchResult> results;
     QString error;
-    if (!m_client->search(pattern, kMaxResults, 0, &results, &error)) {
+    if (!m_client->search(pattern, m_requestedLimit, 0, &results, &error)) {
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
         m_status->setText(QStringLiteral("查询失败：%1").arg(error));
+        updateMoreButton();
         return;
     }
     m_results = results;
     populate();
-    if (m_results.size() >= kMaxResults) {
-        m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（达到上限，请继续细化关键字）")
-                              .arg(m_results.size())
-                              .arg(timer.elapsed()));
+    if (m_results.size() >= m_requestedLimit) {
+        if (m_requestedLimit >= kMaxResults) {
+            m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（已达单次上限 %3，请细化关键字）")
+                                  .arg(m_results.size())
+                                  .arg(timer.elapsed())
+                                  .arg(kMaxResults));
+        } else {
+            m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（点击“加载更多”扩大范围）")
+                                  .arg(m_results.size())
+                                  .arg(timer.elapsed()));
+        }
     } else {
         m_status->setText(QStringLiteral("找到 %1 条结果 · %2 ms")
                               .arg(m_results.size())
                               .arg(timer.elapsed()));
     }
+    updateMoreButton();
 }
 
 void MainWindow::requestQuery()
@@ -341,7 +399,8 @@ void MainWindow::dispatchPending()
         m_pending = false;
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
-        m_status->setText(QStringLiteral("输入文件名即时搜索，最多显示 %1 条").arg(kMaxResults));
+        m_status->setText(QStringLiteral("输入文件名即时搜索，先显示 %1 条，可加载更多").arg(kInitialResults));
+        updateMoreButton();
         return;
     }
     if (!m_client->canConnect()) {
@@ -356,6 +415,7 @@ void MainWindow::dispatchPending()
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
         m_status->setText(QStringLiteral("查询失败：无法连接守护进程，请先启动 ksearchd"));
+        updateMoreButton();
         return;
     }
 
@@ -364,7 +424,8 @@ void MainWindow::dispatchPending()
     m_pending = false;
     m_queryInFlight = true;
     m_status->setText(QStringLiteral("正在查询…"));
-    emit queryRequested(sequence, query, kMaxResults);
+    updateMoreButton();
+    emit queryRequested(sequence, query, m_requestedLimit);
 }
 
 void MainWindow::onQueryFinished(quint64 sequence, QVector<SearchResult> results, qint64 elapsedMs, QString error)
@@ -378,10 +439,17 @@ void MainWindow::onQueryFinished(quint64 sequence, QVector<SearchResult> results
         } else {
             m_results = results;
             populate();
-            if (m_results.size() >= kMaxResults) {
-                m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（达到上限，请继续细化关键字）")
-                                      .arg(m_results.size())
-                                      .arg(elapsedMs));
+            if (m_results.size() >= m_requestedLimit) {
+                if (m_requestedLimit >= kMaxResults) {
+                    m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（已达单次上限 %3，请细化关键字）")
+                                          .arg(m_results.size())
+                                          .arg(elapsedMs)
+                                          .arg(kMaxResults));
+                } else {
+                    m_status->setText(QStringLiteral("显示前 %1 条结果 · %2 ms（点击“加载更多”扩大范围）")
+                                          .arg(m_results.size())
+                                          .arg(elapsedMs));
+                }
             } else {
                 m_status->setText(QStringLiteral("找到 %1 条结果 · %2 ms")
                                       .arg(m_results.size())
@@ -389,6 +457,7 @@ void MainWindow::onQueryFinished(quint64 sequence, QVector<SearchResult> results
             }
         }
     }
+    updateMoreButton();
     dispatchPending();
 }
 
@@ -460,6 +529,7 @@ void MainWindow::pollDaemonStart()
 
 void MainWindow::populate()
 {
+    sortResults();
     m_model->removeRows(0, m_model->rowCount());
     for (const SearchResult &result : m_results) {
         const QFileInfo info(result.path);
@@ -474,6 +544,76 @@ void MainWindow::populate()
         auto *sourceItem = new QStandardItem(result.fromDelta ? QStringLiteral("增量") : QStringLiteral("基础"));
         m_model->appendRow({nameItem, pathItem, sizeItem, timeItem, sourceItem});
     }
+}
+
+void MainWindow::sortResults()
+{
+    if (m_sortColumn < 0) {
+        return;
+    }
+    const int column = m_sortColumn;
+    const bool ascending = m_sortOrder == Qt::AscendingOrder;
+    std::stable_sort(m_results.begin(), m_results.end(),
+                     [column, ascending](const SearchResult &a, const SearchResult &b) {
+        int cmp = 0;
+        switch (column) {
+        case 0:
+            cmp = QString::compare(QFileInfo(a.path).fileName(), QFileInfo(b.path).fileName(),
+                                   Qt::CaseInsensitive);
+            break;
+        case 1:
+            cmp = QString::compare(a.path, b.path, Qt::CaseInsensitive);
+            break;
+        case 2: {
+            const qint64 ka = a.isDir ? -1 : static_cast<qint64>(a.size);
+            const qint64 kb = b.isDir ? -1 : static_cast<qint64>(b.size);
+            cmp = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
+            break;
+        }
+        case 3:
+            cmp = (a.mtimeNs < b.mtimeNs) ? -1 : (a.mtimeNs > b.mtimeNs) ? 1 : 0;
+            break;
+        default:
+            cmp = static_cast<int>(a.fromDelta) - static_cast<int>(b.fromDelta);
+            break;
+        }
+        if (cmp == 0) {
+            cmp = QString::compare(a.path, b.path, Qt::CaseSensitive);
+        }
+        return ascending ? cmp < 0 : cmp > 0;
+    });
+}
+
+void MainWindow::onHeaderClicked(int column)
+{
+    if (m_sortColumn == column) {
+        m_sortOrder = (m_sortOrder == Qt::AscendingOrder) ? Qt::DescendingOrder : Qt::AscendingOrder;
+    } else {
+        m_sortColumn = column;
+        m_sortOrder = Qt::AscendingOrder;
+    }
+    m_table->horizontalHeader()->setSortIndicator(column, m_sortOrder);
+    m_table->horizontalHeader()->setSortIndicatorShown(true);
+    populate();
+}
+
+void MainWindow::loadMore()
+{
+    if (m_requestedLimit >= kMaxResults) {
+        return;
+    }
+    m_requestedLimit = qMin(m_requestedLimit * 2, kMaxResults);
+    requestQuery();
+}
+
+void MainWindow::updateMoreButton()
+{
+    if (!m_moreButton) {
+        return;
+    }
+    const bool canLoadMore = !m_queryInFlight && !m_daemonStarting
+        && m_results.size() >= m_requestedLimit && m_requestedLimit < kMaxResults;
+    m_moreButton->setEnabled(canLoadMore);
 }
 
 int MainWindow::selectedRow() const

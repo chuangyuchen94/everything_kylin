@@ -1,4 +1,6 @@
 use crate::index::{contains_folded, fold_bytes};
+use regex::Regex;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Term {
@@ -22,15 +24,33 @@ pub enum Filter {
     Size { op: CmpOp, bytes: u64 },
     Modified { op: CmpOp, day: i64 },
     Path(String),
+    Regex(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Term(Term),
     Filter(Filter),
+    MatchAll,
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Not(Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Path,
+    Size,
+    Modified,
+    Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedQuery {
+    pub expr: Expr,
+    pub sort: Option<SortKey>,
+    pub descending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +155,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    sort: Option<SortKey>,
+    descending: bool,
 }
 
 impl Parser {
@@ -219,6 +241,41 @@ impl Parser {
                         return Err("path: 后面需要路径关键字".to_string());
                     }
                     return Ok(Expr::Filter(Filter::Path(value)));
+                }
+                "regex" => {
+                    if value.is_empty() {
+                        return Err("regex: 后面需要正则表达式；含空格或 | ! ( ) 时请加双引号".to_string());
+                    }
+                    if let Err(error) = Regex::new(&value) {
+                        return Err(format!("正则表达式无效: {}", error));
+                    }
+                    return Ok(Expr::Filter(Filter::Regex(value)));
+                }
+                "sort" => {
+                    self.sort = Some(match value.to_ascii_lowercase().as_str() {
+                        "name" => SortKey::Name,
+                        "path" => SortKey::Path,
+                        "size" => SortKey::Size,
+                        "dm" | "modified" | "time" | "date" => SortKey::Modified,
+                        "type" => SortKey::Type,
+                        other => {
+                            return Err(format!(
+                                "未知的 sort 字段 \"{}\"，可用 name/path/size/dm/type",
+                                other
+                            ))
+                        }
+                    });
+                    return Ok(Expr::MatchAll);
+                }
+                "order" => {
+                    self.descending = match value.to_ascii_lowercase().as_str() {
+                        "asc" | "ascending" => false,
+                        "desc" | "descending" => true,
+                        other => {
+                            return Err(format!("未知的 order 值 \"{}\"，可用 asc 或 desc", other))
+                        }
+                    };
+                    return Ok(Expr::MatchAll);
                 }
                 _ => {}
             }
@@ -353,7 +410,7 @@ fn parse_modified(value: &str) -> Result<Filter, String> {
     Ok(Filter::Modified { op, day })
 }
 
-pub fn parse_query(input: &str) -> Result<Expr, String> {
+pub fn parse_query_full(input: &str) -> Result<ParsedQuery, String> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err("查询为空".to_string());
@@ -361,12 +418,22 @@ pub fn parse_query(input: &str) -> Result<Expr, String> {
     let mut parser = Parser {
         tokens,
         position: 0,
+        sort: None,
+        descending: false,
     };
     let expr = parser.parse_or()?;
     if parser.peek().is_some() {
         return Err("查询里有多余的内容或括号不匹配".to_string());
     }
-    Ok(expr)
+    Ok(ParsedQuery {
+        expr,
+        sort: parser.sort,
+        descending: parser.descending,
+    })
+}
+
+pub fn parse_query(input: &str) -> Result<Expr, String> {
+    parse_query_full(input).map(|parsed| parsed.expr)
 }
 
 fn compare<T: Ord>(left: T, op: CmpOp, right: T) -> bool {
@@ -438,6 +505,7 @@ fn term_matches(term: &Term, name: &[u8]) -> bool {
 
 fn filter_matches(
     filter: &Filter,
+    regexes: &HashMap<String, Regex>,
     name: &[u8],
     parent: &[u8],
     is_dir: bool,
@@ -481,12 +549,84 @@ fn filter_matches(
             let path = path_bytes(parent, name, &mut buffer);
             contains_folded(path, &fold_bytes(text.as_bytes()))
         }
+        Filter::Regex(pattern) => match regexes.get(pattern) {
+            Some(regex) => regex.is_match(&String::from_utf8_lossy(name)),
+            None => false,
+        },
+    }
+}
+
+/// 预编译正则之后的查询，可在扫描大量条目时复用。
+#[derive(Clone)]
+pub struct PreparedQuery {
+    expr: Expr,
+    regexes: HashMap<String, Regex>,
+    sort: Option<SortKey>,
+    descending: bool,
+}
+
+impl PreparedQuery {
+    pub fn new(parsed: ParsedQuery) -> Result<PreparedQuery, String> {
+        let mut patterns: Vec<String> = Vec::new();
+        collect_regexes(&parsed.expr, &mut patterns);
+        let mut regexes = HashMap::new();
+        for pattern in patterns {
+            if regexes.contains_key(&pattern) {
+                continue;
+            }
+            let compiled = Regex::new(&pattern)
+                .map_err(|error| format!("正则表达式无效: {}", error))?;
+            regexes.insert(pattern, compiled);
+        }
+        Ok(PreparedQuery {
+            expr: parsed.expr,
+            regexes,
+            sort: parsed.sort,
+            descending: parsed.descending,
+        })
+    }
+
+    pub fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub fn sort(&self) -> Option<SortKey> {
+        self.sort
+    }
+
+    pub fn descending(&self) -> bool {
+        self.descending
+    }
+
+    pub fn evaluate(
+        &self,
+        name: &[u8],
+        parent: &[u8],
+        is_dir: bool,
+        size: u64,
+        mtime_ns: i64,
+    ) -> bool {
+        evaluate_expr(&self.expr, &self.regexes, name, parent, is_dir, size, mtime_ns)
+    }
+}
+
+fn collect_regexes(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Filter(Filter::Regex(pattern)) => out.push(pattern.clone()),
+        Expr::And(items) | Expr::Or(items) => {
+            for item in items {
+                collect_regexes(item, out);
+            }
+        }
+        Expr::Not(inner) => collect_regexes(inner, out),
+        _ => {}
     }
 }
 
 /// 按路径各段和名字求值；parent 是相对 root 的父目录路径（根目录为空字节串）。
-pub fn evaluate(
+fn evaluate_expr(
     expr: &Expr,
+    regexes: &HashMap<String, Regex>,
     name: &[u8],
     parent: &[u8],
     is_dir: bool,
@@ -495,26 +635,27 @@ pub fn evaluate(
 ) -> bool {
     match expr {
         Expr::Term(term) => term_matches(term, name),
-        Expr::Filter(filter) => filter_matches(filter, name, parent, is_dir, size, mtime_ns),
+        Expr::Filter(filter) => filter_matches(filter, regexes, name, parent, is_dir, size, mtime_ns),
+        Expr::MatchAll => true,
         Expr::And(items) => items
             .iter()
-            .all(|item| evaluate(item, name, parent, is_dir, size, mtime_ns)),
+            .all(|item| evaluate_expr(item, regexes, name, parent, is_dir, size, mtime_ns)),
         Expr::Or(items) => items
             .iter()
-            .any(|item| evaluate(item, name, parent, is_dir, size, mtime_ns)),
-        Expr::Not(inner) => !evaluate(inner, name, parent, is_dir, size, mtime_ns),
+            .any(|item| evaluate_expr(item, regexes, name, parent, is_dir, size, mtime_ns)),
+        Expr::Not(inner) => !evaluate_expr(inner, regexes, name, parent, is_dir, size, mtime_ns),
     }
 }
 
 /// 保守估计表达式是否可能匹配文件/目录，用于跳过明显不可能命中的扫描。
 pub fn possible_kinds(expr: &Expr) -> (bool, bool) {
     match expr {
-        Expr::Term(_) => (true, true),
+        Expr::Term(_) | Expr::MatchAll => (true, true),
         Expr::Filter(Filter::Ext(_)) | Expr::Filter(Filter::Size { .. }) | Expr::Filter(Filter::Modified { .. }) => {
             (true, false)
         }
         Expr::Filter(Filter::Type { files, dirs }) => (*files, *dirs),
-        Expr::Filter(Filter::Path(_)) => (true, true),
+        Expr::Filter(Filter::Path(_)) | Expr::Filter(Filter::Regex(_)) => (true, true),
         Expr::Not(_) => (true, true),
         Expr::And(items) => {
             let mut files = true;
@@ -553,8 +694,9 @@ mod tests {
     use super::*;
 
     fn matches(query: &str, name: &str, parent: &str, is_dir: bool, size: u64, mtime_ns: i64) -> bool {
-        let expr = parse_query(query).unwrap();
-        evaluate(&expr, name.as_bytes(), parent.as_bytes(), is_dir, size, mtime_ns)
+        let parsed = parse_query_full(query).unwrap();
+        let prepared = PreparedQuery::new(parsed).unwrap();
+        prepared.evaluate(name.as_bytes(), parent.as_bytes(), is_dir, size, mtime_ns)
     }
 
     #[test]
@@ -587,6 +729,26 @@ mod tests {
         assert!(!matches("dm:<2026-01-02", "a.txt", "", false, 1, jan2));
         assert!(matches("path:sub", "a.txt", "/x/sub", false, 1, 0));
         assert!(!matches("path:other", "a.txt", "/x/sub", false, 1, 0));
+    }
+
+    #[test]
+    fn regex_sort_and_nfkc() {
+        assert!(matches("regex:\"^报告.*\\.pdf$\"", "报告2026.pdf", "", false, 1, 0));
+        assert!(!matches("regex:\"^报告.*\\.pdf$\"", "报告2026.docx", "", false, 1, 0));
+        assert!(matches("regex:\"(?i)readme\"", "README.md", "", false, 1, 0));
+        assert!(matches("regex:\"project|计划\"", "年度计划.docx", "", false, 1, 0));
+        assert!(matches("abc123", "ＡＢＣ１２３.txt", "", false, 1, 0));
+        assert!(matches("café", "cafe\u{0301}.txt", "", false, 1, 0));
+
+        let parsed = parse_query_full("报告 sort:size order:desc").unwrap();
+        assert_eq!(parsed.sort, Some(SortKey::Size));
+        assert!(parsed.descending);
+        let parsed = parse_query_full("sort:name").unwrap();
+        assert_eq!(parsed.sort, Some(SortKey::Name));
+        assert!(!parsed.descending);
+        assert!(parse_query_full("sort:unknown").is_err());
+        assert!(parse_query_full("order:sideways").is_err());
+        assert!(parse_query("regex:\"(\"").is_err());
     }
 
     #[test]

@@ -489,14 +489,29 @@ impl Engine {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let expr = query::parse_query(query_text)?;
-        if let Some(literal) = query::simple_literal(&expr) {
-            return Ok(self.search_simple(literal, limit, threads));
-        }
-        Ok(self.search_scan(&expr, limit))
+        let parsed = query::parse_query_full(query_text)?;
+        let prepared = query::PreparedQuery::new(parsed)?;
+        let sort = prepared.sort();
+        let descending = prepared.descending();
+        // 排序需要看到更多候选；不排序时只收集到 limit 就够。
+        let cap = if sort.is_some() {
+            limit.max(SORT_CANDIDATE_CAP)
+        } else {
+            limit
+        };
+        let (file_hits, dir_hits) = match query::simple_literal(prepared.expr()) {
+            Some(literal) => self.search_simple_hits(literal, cap, threads),
+            None => self.search_scan_hits(&prepared, cap),
+        };
+        Ok(finalize_hits(file_hits, dir_hits, limit, sort, descending))
     }
 
-    fn search_simple(&self, literal: &str, limit: usize, threads: usize) -> Vec<QueryHit> {
+    fn search_simple_hits(
+        &self,
+        literal: &str,
+        limit: usize,
+        threads: usize,
+    ) -> (Vec<QueryHit>, Vec<QueryHit>) {
         let folded = fold_bytes(literal.as_bytes());
         let mut file_hits: Vec<QueryHit> = Vec::new();
         let mut dir_hits: Vec<QueryHit> = Vec::new();
@@ -564,10 +579,15 @@ impl Engine {
             }
         }
 
-        merge_hits(file_hits, dir_hits, limit)
+        (file_hits, dir_hits)
     }
 
-    fn search_scan(&self, expr: &query::Expr, limit: usize) -> Vec<QueryHit> {
+    fn search_scan_hits(
+        &self,
+        prepared: &query::PreparedQuery,
+        limit: usize,
+    ) -> (Vec<QueryHit>, Vec<QueryHit>) {
+        let expr = prepared.expr();
         let (want_files, want_dirs) = query::possible_kinds(expr);
         let mut file_hits: Vec<QueryHit> = Vec::new();
         let mut dir_hits: Vec<QueryHit> = Vec::new();
@@ -583,7 +603,7 @@ impl Engine {
                     if file_hits.len() - start >= limit {
                         return false;
                     }
-                    if query::evaluate(expr, entry.name, entry.parent_path, false, entry.size, entry.mtime_ns) {
+                    if prepared.evaluate(entry.name, entry.parent_path, false, entry.size, entry.mtime_ns) {
                         let relative = join_child(entry.parent_path, entry.name);
                         let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
@@ -605,7 +625,7 @@ impl Engine {
                     if dir_hits.len() - start >= limit {
                         return false;
                     }
-                    if query::evaluate(expr, entry.name, entry.parent_path, true, 0, 0) {
+                    if prepared.evaluate(entry.name, entry.parent_path, true, 0, 0) {
                         let relative = join_child(entry.parent_path, entry.name);
                         let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
@@ -639,7 +659,7 @@ impl Engine {
                 continue;
             }
             if let Some((parent, name)) = split_parent_name(path) {
-                if query::evaluate(expr, name, parent, is_dir, meta.size, meta.mtime_ns) {
+                if prepared.evaluate(name, parent, is_dir, meta.size, meta.mtime_ns) {
                     let hit = QueryHit {
                         path: path.clone(),
                         size: meta.size,
@@ -658,7 +678,7 @@ impl Engine {
             }
         }
 
-        merge_hits(file_hits, dir_hits, limit)
+        (file_hits, dir_hits)
     }
 
     /// 对目录时间表做一轮对账，返回需要应用的覆盖层操作。
@@ -669,6 +689,58 @@ impl Engine {
     ) -> ReconcilePlan {
         reconcile_plan_for(&self.roots, &self.overlay, dirs, excludes)
     }
+}
+
+const SORT_CANDIDATE_CAP: usize = 50_000;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortValue {
+    Bytes(Vec<u8>),
+    Number(u64),
+    Time(i64),
+    Kind(u8),
+}
+
+fn hit_sort_value(hit: &QueryHit, key: query::SortKey) -> SortValue {
+    match key {
+        query::SortKey::Name => {
+            SortValue::Bytes(fold_bytes(file_name_component(&hit.path)))
+        }
+        query::SortKey::Path => SortValue::Bytes(hit.path.clone()),
+        query::SortKey::Size => SortValue::Number(hit.size),
+        query::SortKey::Modified => SortValue::Time(hit.mtime_ns),
+        query::SortKey::Type => SortValue::Kind(if hit.is_dir { 1 } else { 0 }),
+    }
+}
+
+fn finalize_hits(
+    file_hits: Vec<QueryHit>,
+    dir_hits: Vec<QueryHit>,
+    limit: usize,
+    sort: Option<query::SortKey>,
+    descending: bool,
+) -> Vec<QueryHit> {
+    let key = match sort {
+        Some(value) => value,
+        None => return merge_hits(file_hits, dir_hits, limit),
+    };
+    let mut all = file_hits;
+    all.extend(dir_hits);
+    let mut keyed: Vec<(SortValue, QueryHit)> = all
+        .into_iter()
+        .map(|hit| (hit_sort_value(&hit, key), hit))
+        .collect();
+    keyed.sort_by(|(left_key, left_hit), (right_key, right_hit)| {
+        let order = left_key
+            .cmp(right_key)
+            .then_with(|| left_hit.path.cmp(&right_hit.path));
+        if descending {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+    keyed.into_iter().take(limit).map(|(_, hit)| hit).collect()
 }
 
 /// 文件和目录分别按路径排序，再交替合并，避免目录（枚举时排在前面）
@@ -1530,6 +1602,38 @@ mod tests {
         let files = engine.search("type:file 项目", 10, 1).unwrap();
         assert_eq!(files.len(), 1);
         assert!(!files[0].is_dir);
+
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn regex_and_sort_options_work() {
+        let temp = temp_dir("sort");
+        let root = temp.join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        make_file(&root.join("Report2024.pdf"), &vec![0u8; 100]);
+        make_file(&root.join("report2025.docx"), &vec![0u8; 300]);
+        make_file(&root.join("notes.txt"), &vec![0u8; 50]);
+        let data = temp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        let engine = Engine::new(snapshot.roots);
+
+        let regex_hits = engine.search("regex:\"^Report[0-9]+\\\\.pdf$\" type:file", 10, 1).unwrap();
+        assert_eq!(regex_hits.len(), 1);
+        assert!(regex_hits[0].path.ends_with(b"Report2024.pdf"));
+
+        let by_size = engine.search("type:file sort:size order:desc", 2, 1).unwrap();
+        assert_eq!(by_size.len(), 2);
+        assert!(by_size[0].path.ends_with(b"report2025.docx"));
+        assert!(by_size[1].path.ends_with(b"Report2024.pdf"));
+
+        let by_name = engine.search("type:file sort:name", 3, 1).unwrap();
+        let names: Vec<String> = by_name
+            .iter()
+            .map(|hit| String::from_utf8_lossy(file_name_component(&hit.path)).into_owned())
+            .collect();
+        assert_eq!(names, vec!["notes.txt", "Report2024.pdf", "report2025.docx"]);
 
         fs::remove_dir_all(&temp).unwrap();
     }

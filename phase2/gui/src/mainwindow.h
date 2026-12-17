@@ -56,6 +56,8 @@ private slots:
     void dispatchPending();
     void onQueryFinished(quint64 sequence, QVector<SearchResult> results, qint64 elapsedMs, QString error);
     void pollDaemonStart();
+    void loadMore();
+    void onHeaderClicked(int column);
     void onDoubleClicked(const QModelIndex &index);
     void onContextMenu(const QPoint &position);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
@@ -72,6 +74,8 @@ private:
     void setupTray();
     void populate();
     void ensureDaemon();
+    void sortResults();
+    void updateMoreButton();
     int selectedRow() const;
     void openPath(const QString &path);
     void revealPath(const QString &path);
@@ -87,6 +91,7 @@ private:
     QTimer *m_debounce = nullptr;
     QTimer *m_daemonPollTimer = nullptr;
     QToolButton *m_menuButton = nullptr;
+    QToolButton *m_moreButton = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_autostartAction = nullptr;
     QAction *m_quitAction = nullptr;
@@ -95,6 +100,9 @@ private:
     QThread *m_queryThread = nullptr;
     QueryWorker *m_worker = nullptr;
     QVector<SearchResult> m_results;
+    int m_requestedLimit = 100;
+    int m_sortColumn = -1;
+    Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
     quint64 m_latestSequence = 0;
     bool m_queryInFlight = false;
     bool m_pending = false;
