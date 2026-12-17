@@ -196,6 +196,7 @@ bool DaemonClient::search(const QString &query,
         result.size = fields.at(2).toLongLong();
         result.mtimeNs = fields.at(3).toLongLong();
         result.fromDelta = fields.at(4) == "d";
+        result.fromList = fields.at(4) == "e";
         const QByteArray pathBytes = hexDecode(fields.at(5), &ok);
         if (!ok) {
             continue;

@@ -1,9 +1,10 @@
 use crate::dirstate::{build_dir_state, load_dir_state, times_from_metadata, DirTimes};
+use crate::efu::{EfuEntry, ATTR_ARCHIVE, ATTR_DIRECTORY};
 use crate::index::{
     build_index_excluding, contains_folded, fold_bytes, Index, QueryMode,
 };
 use crate::query;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +24,7 @@ pub struct QueryHit {
     pub size: u64,
     pub mtime_ns: i64,
     pub from_delta: bool,
+    pub from_list: bool,
     pub is_dir: bool,
 }
 
@@ -278,6 +280,65 @@ pub fn file_name_component(path: &[u8]) -> &[u8] {
     }
 }
 
+/// 同时兼容 Linux 路径（`/`）和从 EFU 导入的 Windows 路径（`\`）的文件名部分。
+pub fn display_name_component(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && (path[end - 1] == b'/' || path[end - 1] == b'\\') {
+        end -= 1;
+    }
+    let trimmed = &path[..end];
+    match trimmed
+        .iter()
+        .rposition(|byte| *byte == b'/' || *byte == b'\\')
+    {
+        Some(position) if position + 1 < trimmed.len() => &trimmed[position + 1..],
+        _ => trimmed,
+    }
+}
+
+pub fn display_parent_component(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && (path[end - 1] == b'/' || path[end - 1] == b'\\') {
+        end -= 1;
+    }
+    let trimmed = &path[..end];
+    match trimmed
+        .iter()
+        .rposition(|byte| *byte == b'/' || *byte == b'\\')
+    {
+        Some(position) if position + 1 < trimmed.len() => {
+            if position == 0 {
+                &trimmed[..1]
+            } else {
+                &trimmed[..position]
+            }
+        }
+        _ => b"",
+    }
+}
+
+/// 从 EFU 导入的文件列表；不依赖磁盘扫描，独立保存在内存索引中。
+#[derive(Clone, Debug)]
+pub struct ImportedList {
+    pub name: String,
+    pub entries: Vec<EfuEntry>,
+    pub file_count: usize,
+    pub dir_count: usize,
+}
+
+impl ImportedList {
+    pub fn new(name: String, entries: Vec<EfuEntry>) -> ImportedList {
+        let dir_count = entries.iter().filter(|entry| entry.is_dir).count();
+        let file_count = entries.len() - dir_count;
+        ImportedList {
+            name,
+            entries,
+            file_count,
+            dir_count,
+        }
+    }
+}
+
 pub fn join_child(parent: &[u8], name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(parent.len() + 1 + name.len());
     out.extend_from_slice(parent);
@@ -353,6 +414,7 @@ impl RootBase {
 pub struct Engine {
     pub roots: Vec<RootBase>,
     pub overlay: Overlay,
+    pub lists: Vec<ImportedList>,
 }
 
 impl Engine {
@@ -360,7 +422,19 @@ impl Engine {
         Engine {
             roots,
             overlay: Overlay::new(),
+            lists: Vec::new(),
         }
+    }
+
+    pub fn add_list(&mut self, list: ImportedList) {
+        self.lists.retain(|existing| existing.name != list.name);
+        self.lists.push(list);
+    }
+
+    pub fn remove_list(&mut self, name: &str) -> bool {
+        let before = self.lists.len();
+        self.lists.retain(|existing| existing.name != name);
+        self.lists.len() != before
     }
 
     pub fn new_single(root: PathBuf, base: Option<Arc<Index>>, base_path: Option<PathBuf>) -> Engine {
@@ -427,6 +501,7 @@ impl Engine {
                     size: base.file_size(hit.segment as usize, hit.id as usize),
                     mtime_ns: base.file_mtime_ns(hit.segment as usize, hit.id as usize),
                     from_delta: false,
+                    from_list: false,
                     is_dir: false,
                 });
             }
@@ -469,6 +544,31 @@ impl Engine {
                         size: meta.size,
                         mtime_ns: meta.mtime_ns,
                         from_delta: true,
+                        from_list: false,
+                        is_dir: false,
+                    });
+                }
+            }
+        }
+        for list in &self.lists {
+            for entry in &list.entries {
+                if entry.is_dir {
+                    continue;
+                }
+                let name = display_name_component(&entry.path);
+                let matched = match mode {
+                    QueryMode::Prefix => fold_bytes(name).starts_with(&folded),
+                    QueryMode::Auto | QueryMode::Substring | QueryMode::Scan => {
+                        contains_folded(name, &folded)
+                    }
+                };
+                if matched {
+                    hits.push(QueryHit {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        mtime_ns: entry.mtime_ns,
+                        from_delta: false,
+                        from_list: true,
                         is_dir: false,
                     });
                 }
@@ -477,6 +577,75 @@ impl Engine {
         hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         hits.truncate(limit);
         Ok(hits)
+    }
+
+    /// 导出当前索引视图（基础快照 + 覆盖层 + 导入的 EFU 列表），用于 EFU 导出。
+    pub fn export_efu_entries(&self) -> Vec<EfuEntry> {
+        let mut map: BTreeMap<Vec<u8>, EfuEntry> = BTreeMap::new();
+        for root in &self.roots {
+            let base = match &root.base {
+                Some(value) => value,
+                None => continue,
+            };
+            base.for_each_file(|entry| {
+                let relative = join_child(entry.parent_path, entry.name);
+                let absolute = Self::absolute_in_root(root, &relative);
+                if !self.overlay.shadows(&absolute) {
+                    map.insert(
+                        absolute.clone(),
+                        EfuEntry {
+                            path: absolute,
+                            size: entry.size,
+                            mtime_ns: entry.mtime_ns,
+                            created_ns: entry.mtime_ns,
+                            attributes: ATTR_ARCHIVE,
+                            is_dir: false,
+                        },
+                    );
+                }
+                true
+            });
+            base.for_each_dir_entry(|entry| {
+                let relative = join_child(entry.parent_path, entry.name);
+                let absolute = Self::absolute_in_root(root, &relative);
+                if !self.overlay.shadows(&absolute) {
+                    map.insert(
+                        absolute.clone(),
+                        EfuEntry {
+                            path: absolute,
+                            size: 0,
+                            mtime_ns: 0,
+                            created_ns: 0,
+                            attributes: ATTR_DIRECTORY,
+                            is_dir: true,
+                        },
+                    );
+                }
+                true
+            });
+        }
+        for (path, entry) in &self.overlay.entries {
+            if let Some(meta) = entry.meta {
+                let is_dir = entry.kind == EntryKind::Dir;
+                map.insert(
+                    path.clone(),
+                    EfuEntry {
+                        path: path.clone(),
+                        size: meta.size,
+                        mtime_ns: meta.mtime_ns,
+                        created_ns: meta.mtime_ns,
+                        attributes: if is_dir { ATTR_DIRECTORY } else { ATTR_ARCHIVE },
+                        is_dir,
+                    },
+                );
+            }
+        }
+        for list in &self.lists {
+            for entry in &list.entries {
+                map.insert(entry.path.clone(), entry.clone());
+            }
+        }
+        map.into_values().collect()
     }
 
     /// 新查询语法入口：解析布尔/通配符/过滤器表达式，结果同时包含文件和目录。
@@ -540,6 +709,7 @@ impl Engine {
                         size: 0,
                         mtime_ns: 0,
                         from_delta: false,
+                        from_list: false,
                         is_dir: true,
                     });
                     true
@@ -561,6 +731,7 @@ impl Engine {
                         size: meta.size,
                         mtime_ns: meta.mtime_ns,
                         from_delta: true,
+                        from_list: false,
                         is_dir: false,
                     });
                     overlay_files += 1;
@@ -573,9 +744,48 @@ impl Engine {
                     size: 0,
                     mtime_ns: 0,
                     from_delta: true,
+                    from_list: false,
                     is_dir: true,
                 });
                 overlay_dirs += 1;
+            }
+        }
+
+        let mut list_files = 0usize;
+        let mut list_dirs = 0usize;
+        for list in &self.lists {
+            for entry in &list.entries {
+                let name = display_name_component(&entry.path);
+                if !contains_folded(name, &folded) {
+                    continue;
+                }
+                if entry.is_dir {
+                    if list_dirs >= limit {
+                        continue;
+                    }
+                    list_dirs += 1;
+                    dir_hits.push(QueryHit {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        mtime_ns: entry.mtime_ns,
+                        from_delta: false,
+                        from_list: true,
+                        is_dir: true,
+                    });
+                } else {
+                    if list_files >= limit {
+                        continue;
+                    }
+                    list_files += 1;
+                    file_hits.push(QueryHit {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        mtime_ns: entry.mtime_ns,
+                        from_delta: false,
+                        from_list: true,
+                        is_dir: false,
+                    });
+                }
             }
         }
 
@@ -612,6 +822,7 @@ impl Engine {
                                 size: entry.size,
                                 mtime_ns: entry.mtime_ns,
                                 from_delta: false,
+                                from_list: false,
                                 is_dir: false,
                             });
                         }
@@ -634,6 +845,7 @@ impl Engine {
                                 size: 0,
                                 mtime_ns: 0,
                                 from_delta: false,
+                                from_list: false,
                                 is_dir: true,
                             });
                         }
@@ -665,6 +877,7 @@ impl Engine {
                         size: meta.size,
                         mtime_ns: meta.mtime_ns,
                         from_delta: true,
+                        from_list: false,
                         is_dir,
                     };
                     if is_dir {
@@ -673,6 +886,39 @@ impl Engine {
                     } else {
                         file_hits.push(hit);
                         overlay_files += 1;
+                    }
+                }
+            }
+        }
+
+        let mut list_files = 0usize;
+        let mut list_dirs = 0usize;
+        for list in &self.lists {
+            for entry in &list.entries {
+                if entry.is_dir {
+                    if !want_dirs || list_dirs >= limit {
+                        continue;
+                    }
+                } else if !want_files || list_files >= limit {
+                    continue;
+                }
+                let name = display_name_component(&entry.path);
+                let parent = display_parent_component(&entry.path);
+                if prepared.evaluate(name, parent, entry.is_dir, entry.size, entry.mtime_ns) {
+                    let hit = QueryHit {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        mtime_ns: entry.mtime_ns,
+                        from_delta: false,
+                        from_list: true,
+                        is_dir: entry.is_dir,
+                    };
+                    if entry.is_dir {
+                        dir_hits.push(hit);
+                        list_dirs += 1;
+                    } else {
+                        file_hits.push(hit);
+                        list_files += 1;
                     }
                 }
             }
@@ -704,7 +950,7 @@ enum SortValue {
 fn hit_sort_value(hit: &QueryHit, key: query::SortKey) -> SortValue {
     match key {
         query::SortKey::Name => {
-            SortValue::Bytes(fold_bytes(file_name_component(&hit.path)))
+            SortValue::Bytes(fold_bytes(display_name_component(&hit.path)))
         }
         query::SortKey::Path => SortValue::Bytes(hit.path.clone()),
         query::SortKey::Size => SortValue::Number(hit.size),
@@ -987,10 +1233,17 @@ pub struct Shared {
     pub excludes_bytes: Vec<Vec<u8>>,
     pub engine: RwLock<Engine>,
     pub rebuilding: AtomicBool,
+    pub paused: AtomicBool,
+    pub refresh_requested: AtomicBool,
+    pub refresh_done: AtomicU64,
     pub generation: AtomicU64,
     pub queries: AtomicU64,
     pub reindex_count: AtomicU64,
     pub reindex_failures: AtomicU64,
+    pub reconcile_count: AtomicU64,
+    pub http_bind: Option<String>,
+    pub http_token_required: bool,
+    pub http_allow_remote: bool,
     pub started: Instant,
 }
 
@@ -1645,5 +1898,80 @@ mod tests {
         assert_eq!(file_name_component(b"/home/u/a.txt"), b"a.txt");
         assert_eq!(file_name_component(b"a.txt"), b"a.txt");
         assert_eq!(normalize_root_bytes(Path::new("/home/u/")), b"/home/u");
+        assert_eq!(
+            display_name_component("C:\\Users\\u\\报告.pdf".as_bytes()),
+            "报告.pdf".as_bytes()
+        );
+        assert_eq!(
+            display_parent_component("C:\\Users\\u\\报告.pdf".as_bytes()),
+            "C:\\Users\\u".as_bytes()
+        );
+    }
+
+    #[test]
+    fn imported_efu_list_participates_in_search_and_export() {
+        let temp = temp_dir("efu-list");
+        let root = temp.join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        make_file(&root.join("local_report.txt"), b"local");
+        let data = temp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        let mut engine = Engine::new(snapshot.roots);
+
+        let entries = vec![
+            EfuEntry {
+                path: "/virtual/导入报告.pdf".as_bytes().to_vec(),
+                size: 999,
+                mtime_ns: 1_700_000_000_000_000_000,
+                created_ns: 1_690_000_000_000_000_000,
+                attributes: ATTR_ARCHIVE,
+                is_dir: false,
+            },
+            EfuEntry {
+                path: "/virtual/报告目录".as_bytes().to_vec(),
+                size: 0,
+                mtime_ns: 0,
+                created_ns: 0,
+                attributes: ATTR_DIRECTORY,
+                is_dir: true,
+            },
+        ];
+        engine.add_list(ImportedList::new("efu-test".to_string(), entries));
+
+        let hits = engine.search("type:file 导入报告", 10, 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/virtual/导入报告.pdf".as_bytes());
+        assert!(hits[0].from_list && !hits[0].from_delta);
+        assert_eq!(hits[0].size, 999);
+
+        let dirs = engine.search("type:dir 报告目录 ext:pdf", 10, 1).unwrap();
+        assert!(dirs.is_empty(), "目录不应参与扩展名过滤");
+        let dirs = engine.search("type:dir 报告目录", 10, 1).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].from_list && dirs[0].is_dir);
+
+        let filtered = engine.search("ext:pdf size:>=900 导入", 10, 1).unwrap();
+        assert_eq!(filtered.len(), 1);
+        let regex_hits = engine.search("regex:\"^导入.*\\\\.pdf$\"", 10, 1).unwrap();
+        assert_eq!(regex_hits.len(), 1);
+
+        let legacy = engine.query("导入", QueryMode::Auto, 10, 1).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].from_list);
+
+        let exported = engine.export_efu_entries();
+        let imported = exported
+            .iter()
+            .find(|entry| entry.path == "/virtual/导入报告.pdf".as_bytes())
+            .expect("导出的列表应包含导入条目");
+        assert_eq!(imported.size, 999);
+        assert_eq!(imported.created_ns, 1_690_000_000_000_000_000);
+        assert!(exported.iter().any(|entry| entry.path.ends_with(b"local_report.txt")));
+
+        assert!(engine.remove_list("efu-test"));
+        assert!(engine.search("导入报告", 10, 1).unwrap().is_empty());
+
+        fs::remove_dir_all(&temp).unwrap();
     }
 }

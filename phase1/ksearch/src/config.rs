@@ -11,6 +11,17 @@ pub struct FileConfig {
     pub reindex_threshold: Option<usize>,
     pub periodic_reindex_secs: Option<u64>,
     pub reconcile_interval_secs: Option<u64>,
+    pub http_bind: Option<String>,
+    pub http_token: Option<String>,
+    pub http_allow_remote: Option<bool>,
+}
+
+fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!("配置项 {} 的布尔值无效: \"{}\"", key, value)),
+    }
 }
 
 fn unquote(value: &str) -> String {
@@ -160,6 +171,23 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
                     }
                     config.excludes.push(value.to_string());
                 }
+                "http_bind" => {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return Err(format!("第 {} 行: http_bind 不能为空", line_no));
+                    }
+                    config.http_bind = Some(value.to_string());
+                }
+                "http_token" => {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return Err(format!("第 {} 行: http_token 不能为空", line_no));
+                    }
+                    config.http_token = Some(value.to_string());
+                }
+                "http_allow_remote" => {
+                    config.http_allow_remote = Some(parse_bool(&key, &value)?);
+                }
                 other => {
                     return Err(format!("第 {} 行: 未知配置项 {}", line_no, other));
                 }
@@ -171,6 +199,57 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
         return Err("配置至少需要一个 [root] path".to_string());
     }
     Ok(config)
+}
+
+/// 把配置结构重新序列化为 INI 文本（不保留原文件注释）。
+pub fn serialize_config(config: &FileConfig) -> String {
+    let mut out = String::new();
+    let mut wrote_general = false;
+    let mut write_general = |line: String| {
+        if !wrote_general {
+            out.push_str("[general]\n");
+            wrote_general = true;
+        }
+        out.push_str(&line);
+    };
+    if let Some(value) = &config.data_dir {
+        write_general(format!("data_dir = {}\n", value.display()));
+    }
+    if let Some(value) = &config.socket {
+        write_general(format!("socket = {}\n", value.display()));
+    }
+    if let Some(value) = config.segment_size {
+        write_general(format!("segment_size = {}\n", value));
+    }
+    if let Some(value) = config.reindex_threshold {
+        write_general(format!("reindex_threshold = {}\n", value));
+    }
+    if let Some(value) = config.periodic_reindex_secs {
+        write_general(format!("periodic_reindex_secs = {}\n", value));
+    }
+    if let Some(value) = config.reconcile_interval_secs {
+        write_general(format!("reconcile_interval_secs = {}\n", value));
+    }
+    if let Some(value) = &config.http_bind {
+        write_general(format!("http_bind = {}\n", value));
+    }
+    if let Some(value) = &config.http_token {
+        write_general(format!("http_token = {}\n", value));
+    }
+    if let Some(value) = config.http_allow_remote {
+        write_general(format!("http_allow_remote = {}\n", value));
+    }
+    for value in &config.excludes {
+        write_general(format!("exclude = {}\n", value));
+    }
+    for root in &config.roots {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[root]\n");
+        out.push_str(&format!("path = {}\n", root.display()));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -214,5 +293,36 @@ path = '/data/work space'
         assert!(parse_config("[general]\nunknown = 1\n[root]\npath=/a\n").is_err());
         assert!(parse_config("[root]\npath=/a\nother=1\n").is_err());
         assert!(parse_config("[general]\nsocket=/tmp/x\n").is_err());
+        assert!(parse_config("[general]\nhttp_allow_remote=maybe\n[root]\npath=/a\n").is_err());
+    }
+
+    #[test]
+    fn parses_and_serializes_http_options() {
+        let text = "[general]\nhttp_bind = 127.0.0.1:8765\nhttp_token = secret-token\nhttp_allow_remote = true\n[root]\npath = /a\n";
+        let config = parse_config(text).unwrap();
+        assert_eq!(config.http_bind, Some("127.0.0.1:8765".to_string()));
+        assert_eq!(config.http_token, Some("secret-token".to_string()));
+        assert_eq!(config.http_allow_remote, Some(true));
+        let serialized = serialize_config(&config);
+        assert_eq!(parse_config(&serialized).unwrap(), config);
+    }
+
+    #[test]
+    fn serialize_round_trips_roots_and_options() {
+        let config = FileConfig {
+            roots: vec![PathBuf::from("/a"), PathBuf::from("/b c")],
+            excludes: vec![".cache".to_string(), "/mnt/x".to_string()],
+            data_dir: Some(PathBuf::from("/data/dir")),
+            socket: Some(PathBuf::from("/tmp/x.sock")),
+            segment_size: Some(50000),
+            reindex_threshold: Some(100),
+            periodic_reindex_secs: Some(0),
+            reconcile_interval_secs: Some(30),
+            http_bind: Some("127.0.0.1:9000".to_string()),
+            http_token: None,
+            http_allow_remote: Some(false),
+        };
+        let serialized = serialize_config(&config);
+        assert_eq!(parse_config(&serialized).unwrap(), config);
     }
 }

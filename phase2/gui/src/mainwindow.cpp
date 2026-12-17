@@ -17,6 +17,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -24,6 +25,7 @@
 #include <QPainter>
 #include <QProcess>
 #include <QSignalBlocker>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <QStandardItemModel>
@@ -88,6 +90,82 @@ QString desktopExecEscape(QString path)
     path.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
     path.replace(QLatin1Char('"'), QStringLiteral("\\\""));
     return path;
+}
+
+struct SavedEntry {
+    QString name;
+    QString query;
+};
+
+QString savedSearchesPath()
+{
+    const QByteArray overridePath = qgetenv("KSEARCH_SAVED_FILE");
+    if (!overridePath.isEmpty()) {
+        return QString::fromLocal8Bit(overridePath);
+    }
+    const QByteArray xdgConfig = qgetenv("XDG_CONFIG_HOME");
+    QString base;
+    if (!xdgConfig.isEmpty()) {
+        base = QString::fromLocal8Bit(xdgConfig);
+    } else {
+        base = QDir::homePath() + QStringLiteral("/.config");
+    }
+    return base + QStringLiteral("/kylin-search/saved.tsv");
+}
+
+QVector<SavedEntry> loadSavedSearches()
+{
+    QVector<SavedEntry> items;
+    QFile file(savedSearchesPath());
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return items;
+    }
+    QTextStream in(&file);
+    in.setCodec("UTF-8");
+    if (in.readLine() != QStringLiteral("KSSAVED 1")) {
+        return items;
+    }
+    while (!in.atEnd()) {
+        const QString line = in.readLine();
+        if (line.trimmed().isEmpty()) {
+            continue;
+        }
+        const QStringList fields = line.split(QLatin1Char('\t'));
+        if (fields.size() != 2) {
+            continue;
+        }
+        bool okName = false;
+        bool okQuery = false;
+        const QByteArray nameBytes = DaemonClient::hexDecode(fields.at(0).toLatin1(), &okName);
+        const QByteArray queryBytes = DaemonClient::hexDecode(fields.at(1).toLatin1(), &okQuery);
+        if (!okName || !okQuery) {
+            continue;
+        }
+        SavedEntry entry;
+        entry.name = QString::fromUtf8(nameBytes);
+        entry.query = QString::fromUtf8(queryBytes);
+        items.append(entry);
+    }
+    return items;
+}
+
+bool saveSavedSearches(const QVector<SavedEntry> &items)
+{
+    const QString path = savedSearchesPath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    QTextStream out(&file);
+    out.setCodec("UTF-8");
+    out << "KSSAVED 1\n";
+    for (const SavedEntry &entry : items) {
+        out << QString::fromLatin1(DaemonClient::hexEncode(entry.name.toUtf8())) << '\t'
+            << QString::fromLatin1(DaemonClient::hexEncode(entry.query.toUtf8())) << '\n';
+    }
+    out.flush();
+    return file.commit();
 }
 
 /// 路径列从右侧截断会丢掉最有区分度的目录尾部，这里改为中间省略，
@@ -280,10 +358,74 @@ void MainWindow::buildMenus()
     connect(m_quitAction, &QAction::triggered, this, &MainWindow::quitApplication);
 
     auto *buttonMenu = new QMenu(this);
+    m_savedMenu = buttonMenu->addMenu(QStringLiteral("保存的搜索"));
+    connect(m_savedMenu, &QMenu::aboutToShow, this, [this]() { populateSavedMenu(); });
+    populateSavedMenu();
+    buttonMenu->addSeparator();
     buttonMenu->addAction(m_autostartAction);
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_quitAction);
     m_menuButton->setMenu(buttonMenu);
+}
+
+void MainWindow::populateSavedMenu()
+{
+    if (!m_savedMenu) {
+        return;
+    }
+    m_savedMenu->clear();
+    const QVector<SavedEntry> items = loadSavedSearches();
+    for (const SavedEntry &entry : items) {
+        QAction *action = m_savedMenu->addAction(entry.name);
+        action->setToolTip(entry.query);
+        const QString query = entry.query;
+        connect(action, &QAction::triggered, this, [this, query]() { setQueryAndRun(query); });
+    }
+    if (!items.isEmpty()) {
+        m_savedMenu->addSeparator();
+    }
+    QAction *saveAction = m_savedMenu->addAction(QStringLiteral("保存当前搜索…"));
+    connect(saveAction, &QAction::triggered, this, &MainWindow::saveCurrentSearch);
+}
+
+void MainWindow::saveCurrentSearch()
+{
+    const QString query = m_search->text().trimmed();
+    if (query.isEmpty()) {
+        m_status->setText(QStringLiteral("当前没有可保存的搜索"));
+        return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, QStringLiteral("保存搜索"),
+                                               QStringLiteral("名称："), QLineEdit::Normal,
+                                               query.left(32), &ok).trimmed();
+    if (!ok || name.isEmpty()) {
+        return;
+    }
+    if (name.size() > 128) {
+        m_status->setText(QStringLiteral("名称不能超过 128 个字符"));
+        return;
+    }
+    QVector<SavedEntry> items = loadSavedSearches();
+    bool updated = false;
+    for (SavedEntry &entry : items) {
+        if (entry.name == name) {
+            entry.query = query;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        SavedEntry entry;
+        entry.name = name;
+        entry.query = query;
+        items.append(entry);
+    }
+    if (!saveSavedSearches(items)) {
+        m_status->setText(QStringLiteral("保存搜索失败：无法写入 %1").arg(savedSearchesPath()));
+        return;
+    }
+    m_status->setText(QStringLiteral("已保存搜索：%1").arg(name));
 }
 
 void MainWindow::setupTray()
@@ -541,7 +683,10 @@ void MainWindow::populate()
         auto *sizeItem = new QStandardItem(result.isDir ? QStringLiteral("目录") : humanSize(result.size));
         sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         auto *timeItem = new QStandardItem(result.isDir ? QStringLiteral("-") : formatTime(result.mtimeNs));
-        auto *sourceItem = new QStandardItem(result.fromDelta ? QStringLiteral("增量") : QStringLiteral("基础"));
+        auto *sourceItem = new QStandardItem(result.fromList
+                                                 ? QStringLiteral("导入")
+                                                 : (result.fromDelta ? QStringLiteral("增量")
+                                                                     : QStringLiteral("基础")));
         m_model->appendRow({nameItem, pathItem, sizeItem, timeItem, sourceItem});
     }
 }
@@ -573,9 +718,12 @@ void MainWindow::sortResults()
         case 3:
             cmp = (a.mtimeNs < b.mtimeNs) ? -1 : (a.mtimeNs > b.mtimeNs) ? 1 : 0;
             break;
-        default:
-            cmp = static_cast<int>(a.fromDelta) - static_cast<int>(b.fromDelta);
+        default: {
+            const int ka = a.fromList ? 2 : (a.fromDelta ? 1 : 0);
+            const int kb = b.fromList ? 2 : (b.fromDelta ? 1 : 0);
+            cmp = ka - kb;
             break;
+        }
         }
         if (cmp == 0) {
             cmp = QString::compare(a.path, b.path, Qt::CaseSensitive);

@@ -1,17 +1,22 @@
 #[cfg(target_os = "linux")]
 mod platform {
+    use ksearch::api;
     use ksearch::config::{parse_config, FileConfig};
+    use ksearch::efu;
     use ksearch::engine::{
-        build_snapshot_multi, load_latest_snapshot_multi, read_engine, start_reindex, Engine,
-        Shared,
+        build_snapshot_multi, bytes_to_path, load_latest_snapshot_multi, read_engine,
+        start_reindex, write_engine, Engine, ImportedList, Shared,
     };
+    use ksearch::http;
     use ksearch::index::QueryMode;
     use ksearch::inotify::Watcher;
     use ksearch::protocol::{hex_decode, hex_encode, one_line};
+    use ksearch::saved::validate_name;
     use std::collections::{HashMap, HashSet};
     use std::env;
     use std::fs;
-    use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::raw::c_int;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
@@ -30,6 +35,7 @@ ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和�
   ksearchd [--config <文件>] [--root <目录>] [--data-dir <目录>] [--socket <路径>]
            [--segment-size 100000] [--reindex-threshold 20000]
            [--periodic-reindex-secs 0] [--reconcile-interval-secs 60]
+           [--http-bind <IP:端口>] [--http-token <令牌>] [--http-allow-remote]
   ksearchd [现有参数...] --install-autostart     # 写用户级 ~/.config/autostart/ksearchd.desktop
   ksearchd --uninstall-autostart                 # 删除该自启动项
 
@@ -47,6 +53,10 @@ ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和�
   reconcile_interval_secs = 60
   exclude = .cache
   exclude = /mnt/backup
+  # HTTP JSON 接口默认关闭；建议只绑定回环地址
+  http_bind = 127.0.0.1:8765
+  # http_token = 至少8位的访问令牌（也可用 KSEARCH_HTTP_TOKEN）
+  # http_allow_remote = true 必须显式打开；非回环绑定同时要求令牌
 
   [root]
   path = ~/Documents
@@ -59,6 +69,9 @@ ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和�
   --socket                   $XDG_RUNTIME_DIR/kylin-search.sock
   --periodic-reindex-secs    0 表示不做定时全量重建；溢出/阈值/手动 REINDEX 仍会触发
   --reconcile-interval-secs  60 表示每 60 秒做一轮目录 mtime 对账；0 关闭
+  --http-bind                不设置表示关闭 HTTP 接口；127.0.0.1:0 可让系统分配端口
+  --http-token               HTTP Bearer 令牌（也可用环境变量 KSEARCH_HTTP_TOKEN）
+  --http-allow-remote        显式确认允许监听非回环地址（同时必须设置令牌）
 
 exclude 为绝对路径时直接排除该目录；为相对路径时按每个根目录解析（例如 .cache
 表示 <root>/.cache）。启动时若数据目录里有与当前根目录/排除规则匹配的快照，会直接
@@ -74,6 +87,9 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         reindex_threshold: usize,
         periodic_reindex_secs: u64,
         reconcile_interval_secs: u64,
+        http_bind: Option<SocketAddr>,
+        http_token: Option<String>,
+        http_allow_remote: bool,
     }
 
     fn arg_value(args: &[String], name: &str) -> Option<String> {
@@ -241,6 +257,57 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         excludes.sort();
         excludes.dedup();
 
+        let raw_bind = arg_value(args, "--http-bind").or_else(|| file_config.http_bind.clone());
+        let mut http_token = arg_value(args, "--http-token")
+            .or_else(|| file_config.http_token.clone())
+            .or_else(|| env::var("KSEARCH_HTTP_TOKEN").ok())
+            .filter(|value| !value.trim().is_empty());
+        if let Some(token) = &http_token {
+            if token.chars().count() < 8 {
+                return Err("HTTP 令牌长度至少为 8 个字符".to_string());
+            }
+        }
+        let http_allow_remote = args.iter().any(|arg| arg == "--http-allow-remote")
+            || file_config.http_allow_remote.unwrap_or(false);
+        let http_bind = match raw_bind {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("--http-bind 不能为空".to_string());
+                }
+                let normalized = if let Some(rest) = trimmed.strip_prefix("localhost:") {
+                    format!("127.0.0.1:{}", rest)
+                } else {
+                    trimmed.to_string()
+                };
+                let address: SocketAddr = normalized.parse().map_err(|_| {
+                    format!("--http-bind 需要 IP:端口 格式（例如 127.0.0.1:8765）: {}", raw)
+                })?;
+                if !address.ip().is_loopback() {
+                    if !http_allow_remote {
+                        return Err(format!(
+                            "HTTP 绑定到非回环地址 {} 需要显式加 --http-allow-remote（或配置 http_allow_remote = true）",
+                            address
+                        ));
+                    }
+                    if http_token.is_none() {
+                        return Err(format!(
+                            "HTTP 绑定到非回环地址 {} 必须同时设置访问令牌（--http-token / http_token / KSEARCH_HTTP_TOKEN）",
+                            address
+                        ));
+                    }
+                }
+                Some(address)
+            }
+            None => {
+                if args.iter().any(|arg| arg == "--http-allow-remote") {
+                    return Err("--http-allow-remote 需要与 --http-bind 一起使用".to_string());
+                }
+                http_token = None;
+                None
+            }
+        };
+
         Ok(Options {
             roots,
             excludes,
@@ -250,6 +317,9 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             reindex_threshold,
             periodic_reindex_secs,
             reconcile_interval_secs,
+            http_bind,
+            http_token,
+            http_allow_remote: http_allow_remote && http_bind.is_some(),
         })
     }
 
@@ -362,6 +432,108 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         Ok(())
     }
 
+    fn lists_dir(data_dir: &Path) -> PathBuf {
+        data_dir.join("lists")
+    }
+
+    fn persisted_list_path(data_dir: &Path, name: &str) -> PathBuf {
+        lists_dir(data_dir).join(format!("{}.efu", hex_encode(name.as_bytes())))
+    }
+
+    fn load_persisted_lists(data_dir: &Path) -> Vec<ImportedList> {
+        let mut lists: Vec<ImportedList> = Vec::new();
+        let entries = match fs::read_dir(lists_dir(data_dir)) {
+            Ok(value) => value,
+            Err(_) => return lists,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("efu") {
+                continue;
+            }
+            let stem = match path.file_stem().and_then(|value| value.to_str()) {
+                Some(value) => value,
+                None => continue,
+            };
+            let name = match hex_decode(stem).ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
+                Some(value) => value,
+                None => {
+                    eprintln!("[ksearchd] 忽略无法识别的导入列表文件: {}", path.display());
+                    continue;
+                }
+            };
+            match efu::parse_efu_file(&path) {
+                Ok(entries) => {
+                    eprintln!(
+                        "[ksearchd] loaded imported list name={:?} entries={}",
+                        name,
+                        entries.len()
+                    );
+                    lists.push(ImportedList::new(name, entries));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[ksearchd] 忽略损坏的导入列表 {}: {}",
+                        path.display(),
+                        error
+                    );
+                }
+            }
+        }
+        lists.sort_by(|left, right| left.name.cmp(&right.name));
+        lists
+    }
+
+    fn import_list(shared: &Arc<Shared>, name_hex: &str, path_hex: &str) -> Result<String, String> {
+        let name_bytes = hex_decode(name_hex)?;
+        let raw_name = String::from_utf8(name_bytes)
+            .map_err(|_| "列表名称必须是 UTF-8".to_string())?;
+        let name = validate_name(&raw_name)?;
+        let path_bytes = hex_decode(path_hex)?;
+        let source_path = bytes_to_path(&path_bytes);
+        let bytes = fs::read(&source_path)
+            .map_err(|error| format!("无法读取 {}: {}", source_path.display(), error))?;
+        let entries = efu::parse_efu_bytes(&bytes)
+            .map_err(|error| format!("{}: {}", source_path.display(), error))?;
+        let list = ImportedList::new(name.clone(), entries);
+        let summary = format!(
+            "entries={} files={} dirs={}",
+            list.entries.len(),
+            list.file_count,
+            list.dir_count
+        );
+        let dir = lists_dir(&shared.data_dir);
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("无法创建导入列表目录 {}: {}", dir.display(), error))?;
+        let target = persisted_list_path(&shared.data_dir, &name);
+        let temp = PathBuf::from(format!("{}.tmp.{}.efu", target.display(), process::id()));
+        fs::write(&temp, &bytes)
+            .map_err(|error| format!("无法写入导入列表缓存 {}: {}", temp.display(), error))?;
+        if let Err(error) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("无法保存导入列表 {}: {}", target.display(), error));
+        }
+        write_engine(shared).add_list(list);
+        Ok(summary)
+    }
+
+    fn unimport_list(shared: &Arc<Shared>, name_hex: &str) -> Result<String, String> {
+        let name_bytes = hex_decode(name_hex)?;
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| "列表名称必须是 UTF-8".to_string())?;
+        let removed = write_engine(shared).remove_list(&name);
+        if !removed {
+            return Err(format!("导入列表不存在: {}", name));
+        }
+        let path = persisted_list_path(&shared.data_dir, &name);
+        match fs::remove_file(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("[ksearchd] 无法删除导入列表缓存 {}: {}", path.display(), error),
+        }
+        Ok(format!("unimported name={}", one_line(&name)))
+    }
+
     fn status_lines(shared: &Shared) -> Vec<String> {
         let engine = read_engine(shared);
         let mut lines = Vec::new();
@@ -436,12 +608,34 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         lines.push(format!("prefix_deletes={}", engine.overlay.prefix_deletes()));
         lines.push(format!("overlay_seq={}", engine.overlay.seq()));
         lines.push(format!("rebuilding={}", shared.rebuilding.load(Ordering::Relaxed)));
+        lines.push(format!("paused={}", shared.paused.load(Ordering::Relaxed)));
         lines.push(format!("generation={}", shared.generation.load(Ordering::Relaxed)));
         lines.push(format!("reindex_count={}", shared.reindex_count.load(Ordering::Relaxed)));
         lines.push(format!("reindex_failures={}", shared.reindex_failures.load(Ordering::Relaxed)));
+        lines.push(format!("reconcile_count={}", shared.reconcile_count.load(Ordering::Relaxed)));
         lines.push(format!("queries={}", shared.queries.load(Ordering::Relaxed)));
         lines.push(format!("reindex_threshold={}", shared.reindex_threshold));
         lines.push(format!("segment_size={}", shared.segment_size));
+        lines.push(format!("protocol={}", api::PROTOCOL_VERSION));
+        lines.push(format!("daemon_version={}", api::DAEMON_VERSION));
+        lines.push(format!("http_enabled={}", shared.http_bind.is_some()));
+        lines.push(format!(
+            "http_bind={}",
+            shared
+                .http_bind
+                .as_deref()
+                .map(one_line)
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        lines.push(format!("http_allow_remote={}", shared.http_allow_remote));
+        lines.push(format!("http_token_required={}", shared.http_token_required));
+        lines.push(format!("list_count={}", engine.lists.len()));
+        for (index, list) in engine.lists.iter().enumerate() {
+            lines.push(format!("list[{}].name={}", index, one_line(&list.name)));
+            lines.push(format!("list[{}].entries={}", index, list.entries.len()));
+            lines.push(format!("list[{}].files={}", index, list.file_count));
+            lines.push(format!("list[{}].dirs={}", index, list.dir_count));
+        }
         lines.push(format!("uptime_secs={}", shared.started.elapsed().as_secs()));
         lines
     }
@@ -454,6 +648,269 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 .map(|value| value.get())
                 .unwrap_or(1)
                 .min(16)
+        }
+    }
+
+    fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in left.iter().zip(right.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    fn http_authorized(request: &http::HttpRequest, token: Option<&str>) -> bool {
+        let expected = match token {
+            Some(value) => value,
+            None => return true,
+        };
+        if let Some(header) = request.header("authorization") {
+            if let Some((scheme, value)) = header.split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer")
+                    && constant_time_eq(value.trim().as_bytes(), expected.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(value) = request.param("token") {
+            if constant_time_eq(value.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn parse_http_usize(
+        raw: Option<&str>,
+        default: usize,
+        min: usize,
+        max: usize,
+        name: &str,
+    ) -> Result<usize, String> {
+        let value = match raw {
+            Some(text) => text
+                .parse::<usize>()
+                .map_err(|_| format!("{} 必须是整数", name))?,
+            None => default,
+        };
+        if value < min || value > max {
+            return Err(format!("{} 取值范围为 {}..{}", name, min, max));
+        }
+        Ok(value)
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+        let mut data: Vec<u8> = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            if data.len() > 64 * 1024 {
+                return Err("HTTP 请求头过大".to_string());
+            }
+            let count = stream
+                .read(&mut buffer)
+                .map_err(|error| format!("读取 HTTP 请求失败: {}", error))?;
+            if count == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..count]);
+            if data.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        if data.is_empty() {
+            return Err("空请求".to_string());
+        }
+        Ok(data)
+    }
+
+    fn send_http_json(
+        stream: &mut TcpStream,
+        status: u16,
+        body: &str,
+        extra_headers: &[(&str, &str)],
+    ) {
+        let bytes = http::response(
+            status,
+            "application/json; charset=utf-8",
+            body,
+            extra_headers,
+        );
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+    }
+
+    fn handle_http_client(mut stream: TcpStream, shared: Arc<Shared>, token: Option<String>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let raw = match read_http_request(&mut stream) {
+            Ok(value) => value,
+            Err(error) => {
+                send_http_json(
+                    &mut stream,
+                    400,
+                    &api::error_json(Some("http"), &error),
+                    &[],
+                );
+                return;
+            }
+        };
+        let request = match http::parse_request(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                send_http_json(
+                    &mut stream,
+                    400,
+                    &api::error_json(Some("http"), &error),
+                    &[],
+                );
+                return;
+            }
+        };
+        if request.method != "GET" {
+            send_http_json(
+                &mut stream,
+                405,
+                &api::error_json(Some("http"), "只支持 GET"),
+                &[("Allow", "GET")],
+            );
+            return;
+        }
+        if !http_authorized(&request, token.as_deref()) {
+            send_http_json(
+                &mut stream,
+                401,
+                &api::error_json(Some("http"), "未授权：需要 Bearer 令牌或 token 查询参数"),
+                &[("WWW-Authenticate", "Bearer")],
+            );
+            return;
+        }
+        match request.path.as_str() {
+            "/v1/health" | "/v1/ping" => {
+                send_http_json(&mut stream, 200, &api::health_json(), &[]);
+            }
+            "/v1/status" => {
+                let lines = status_lines(&shared);
+                send_http_json(
+                    &mut stream,
+                    200,
+                    &api::status_lines_to_json(&lines),
+                    &[],
+                );
+            }
+            "/v1/lists" => {
+                let lists = {
+                    let engine = read_engine(&shared);
+                    engine
+                        .lists
+                        .iter()
+                        .map(|list| {
+                            (
+                                list.name.clone(),
+                                list.entries.len(),
+                                list.file_count,
+                                list.dir_count,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                send_http_json(&mut stream, 200, &api::lists_json(&lists), &[]);
+            }
+            "/v1/search" => {
+                let query = match request.param("q") {
+                    Some(value) if !value.is_empty() => value.to_string(),
+                    _ => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("search"), "缺少非空的 q 参数"),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+                let limit = match parse_http_usize(request.param("limit"), 50, 1, 100_000, "limit")
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("search"), &error),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+                let threads =
+                    match parse_http_usize(request.param("threads"), 0, 0, 64, "threads") {
+                        Ok(value) => value,
+                        Err(error) => {
+                            send_http_json(
+                                &mut stream,
+                                400,
+                                &api::error_json(Some("search"), &error),
+                                &[],
+                            );
+                            return;
+                        }
+                    };
+                let started = Instant::now();
+                let result = {
+                    let engine = read_engine(&shared);
+                    engine.search(&query, limit, resolve_threads(threads))
+                };
+                match result {
+                    Ok(hits) => {
+                        shared.queries.fetch_add(1, Ordering::Relaxed);
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        let body = api::search_json(
+                            "search",
+                            &query,
+                            limit,
+                            threads,
+                            elapsed_ms,
+                            &hits,
+                        );
+                        send_http_json(&mut stream, 200, &body, &[]);
+                    }
+                    Err(error) => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("search"), &error),
+                            &[],
+                        );
+                    }
+                }
+            }
+            other => {
+                send_http_json(
+                    &mut stream,
+                    404,
+                    &api::error_json(Some("http"), &format!("未知路径 {}", other)),
+                    &[],
+                );
+            }
+        }
+    }
+
+    fn http_server(listener: TcpListener, shared: Arc<Shared>, token: Option<String>) {
+        for connection in listener.incoming() {
+            match connection {
+                Ok(stream) => {
+                    let shared = Arc::clone(&shared);
+                    let token = token.clone();
+                    thread::spawn(move || handle_http_client(stream, shared, token));
+                }
+                Err(error) => {
+                    eprintln!("[ksearchd] http accept failed: {}", error);
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
     }
 
@@ -478,6 +935,111 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             match command {
                 "PING" => {
                     writeln!(writer, "PONG").map_err(|error| error.to_string())?;
+                }
+                "VERSION" => {
+                    writeln!(
+                        writer,
+                        "OK protocol={} schema={} daemon={}",
+                        api::PROTOCOL_VERSION,
+                        api::SCHEMA_VERSION,
+                        api::DAEMON_VERSION
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                "PAUSE" => {
+                    shared.paused.store(true, Ordering::SeqCst);
+                    writeln!(writer, "OK paused").map_err(|error| error.to_string())?;
+                }
+                "RESUME" => {
+                    shared.paused.store(false, Ordering::SeqCst);
+                    writeln!(writer, "OK resumed").map_err(|error| error.to_string())?;
+                }
+                "REFRESH" => {
+                    if shared.paused.load(Ordering::SeqCst) {
+                        return Err("索引已暂停，先执行 RESUME".to_string());
+                    }
+                    let before = shared.refresh_done.load(Ordering::SeqCst);
+                    shared.refresh_requested.store(true, Ordering::SeqCst);
+                    let started = Instant::now();
+                    loop {
+                        if shared.refresh_done.load(Ordering::SeqCst) > before {
+                            break;
+                        }
+                        if shared.paused.load(Ordering::SeqCst) {
+                            shared.refresh_requested.store(false, Ordering::SeqCst);
+                            return Err("索引已暂停，先执行 RESUME".to_string());
+                        }
+                        if started.elapsed() > Duration::from_secs(60) {
+                            return Err("refresh 超时".to_string());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    writeln!(writer, "OK refreshed").map_err(|error| error.to_string())?;
+                }
+                "LISTS" => {
+                    let lists: Vec<(String, usize, usize, usize)> = {
+                        let engine = read_engine(&shared);
+                        engine
+                            .lists
+                            .iter()
+                            .map(|list| {
+                                (
+                                    list.name.clone(),
+                                    list.entries.len(),
+                                    list.file_count,
+                                    list.dir_count,
+                                )
+                            })
+                            .collect()
+                    };
+                    writeln!(writer, "OK {}", lists.len()).map_err(|error| error.to_string())?;
+                    for (name, entries, files, dirs) in &lists {
+                        writeln!(
+                            writer,
+                            "LIST {} {} {} {}",
+                            hex_encode(name.as_bytes()),
+                            entries,
+                            files,
+                            dirs
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    writeln!(writer, "END").map_err(|error| error.to_string())?;
+                }
+                "IMPORT" => {
+                    if parts.len() != 3 {
+                        return Err("用法: IMPORT <hex-name> <hex-path>".to_string());
+                    }
+                    let summary = import_list(&shared, parts[1], parts[2])?;
+                    writeln!(writer, "OK {}", summary).map_err(|error| error.to_string())?;
+                }
+                "UNIMPORT" => {
+                    if parts.len() != 2 {
+                        return Err("用法: UNIMPORT <hex-name>".to_string());
+                    }
+                    let summary = unimport_list(&shared, parts[1])?;
+                    writeln!(writer, "OK {}", summary).map_err(|error| error.to_string())?;
+                }
+                "EXPORT" => {
+                    let entries = {
+                        let engine = read_engine(&shared);
+                        engine.export_efu_entries()
+                    };
+                    writeln!(writer, "OK {}", entries.len()).map_err(|error| error.to_string())?;
+                    for entry in &entries {
+                        writeln!(
+                            writer,
+                            "ENTRY {} {} {} {} {} {}",
+                            if entry.is_dir { "dir" } else { "file" },
+                            entry.size,
+                            entry.mtime_ns,
+                            entry.created_ns,
+                            entry.attributes,
+                            hex_encode(&entry.path)
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
                 "QUERY" => {
                     if parts.len() != 5 {
@@ -509,7 +1071,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                             "HIT {} {} {} {}",
                             hit.size,
                             hit.mtime_ns,
-                            if hit.from_delta { "d" } else { "b" },
+                            api::hit_source_token(hit),
                             hex_encode(&hit.path)
                         )
                         .map_err(|error| error.to_string())?;
@@ -546,7 +1108,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                             if hit.is_dir { "dir" } else { "file" },
                             hit.size,
                             hit.mtime_ns,
-                            if hit.from_delta { "d" } else { "b" },
+                            api::hit_source_token(hit),
                             hex_encode(&hit.path)
                         )
                         .map_err(|error| error.to_string())?;
@@ -561,6 +1123,9 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
                 "REINDEX" => {
+                    if shared.paused.load(Ordering::SeqCst) {
+                        return Err("索引已暂停，先执行 RESUME".to_string());
+                    }
                     if start_reindex(&shared) {
                         writeln!(writer, "OK reindex_started").map_err(|error| error.to_string())?;
                     } else {
@@ -605,6 +1170,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         if let Some(unknown) = args.iter().find(|argument| argument.starts_with("--")
             && !["--config", "--root", "--data-dir", "--socket", "--segment-size",
                  "--reindex-threshold", "--periodic-reindex-secs", "--reconcile-interval-secs",
+                 "--http-bind", "--http-token", "--http-allow-remote",
                  "--install-autostart", "--uninstall-autostart"]
                 .contains(&argument.as_str())
             && !argument.contains('='))
@@ -636,6 +1202,20 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         excludes.sort();
         excludes.dedup();
         prepare_socket(&options.socket)?;
+
+        let http_listener = match options.http_bind {
+            Some(address) => {
+                let listener = TcpListener::bind(address)
+                    .map_err(|error| format!("无法监听 HTTP {}: {}", address, error))?;
+                let actual = listener
+                    .local_addr()
+                    .map_err(|error| format!("无法读取 HTTP 监听地址: {}", error))?;
+                Some((listener, actual))
+            }
+            None => None,
+        };
+        let http_bind_text = http_listener.as_ref().map(|(_, actual)| actual.to_string());
+        let http_token_required = options.http_bind.is_some() && options.http_token.is_some();
 
         let root_bytes_list: Vec<Vec<u8>> = options
             .roots
@@ -679,7 +1259,10 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 (watcher, snapshot.roots, 1, dir_count)
             };
 
-        let engine = Engine::new(root_bases);
+        let mut engine = Engine::new(root_bases);
+        for list in load_persisted_lists(&data_dir) {
+            engine.add_list(list);
+        }
         let shared = Arc::new(Shared {
             roots: options.roots.clone(),
             data_dir: data_dir.clone(),
@@ -689,10 +1272,17 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             excludes_bytes: exclude_bytes,
             engine: RwLock::new(engine),
             rebuilding: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            refresh_requested: AtomicBool::new(false),
+            refresh_done: AtomicU64::new(0),
             generation: AtomicU64::new(generation),
             queries: AtomicU64::new(0),
             reindex_count: AtomicU64::new(0),
             reindex_failures: AtomicU64::new(0),
+            reconcile_count: AtomicU64::new(0),
+            http_bind: http_bind_text.clone(),
+            http_token_required,
+            http_allow_remote: options.http_allow_remote,
             started: Instant::now(),
         });
 
@@ -744,6 +1334,23 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             root_text.join(", "),
             options.socket.display()
         );
+        if let Some((http_listener, actual)) = http_listener {
+            eprintln!(
+                "[ksearchd] http listening on http://{} (token_required={}, loopback={})",
+                actual,
+                options.http_token.is_some(),
+                actual.ip().is_loopback()
+            );
+            if !actual.ip().is_loopback() {
+                eprintln!(
+                    "[ksearchd] 警告: HTTP 正在监听非回环地址 {}；查询内容和文件名会以明文传输，请确认网络边界并妥善保管访问令牌",
+                    actual
+                );
+            }
+            let shared_http = Arc::clone(&shared);
+            let token_for_thread = options.http_token.clone();
+            thread::spawn(move || http_server(http_listener, shared_http, token_for_thread));
+        }
 
         for connection in listener.incoming() {
             match connection {

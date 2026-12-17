@@ -1,16 +1,26 @@
-# 麒麟文件搜索：P1 完整包（配置/多根目录/自启/后台查询/查询增强）
+# 麒麟文件搜索：阶段 3 完整包（自动化接口/EFU/HTTP + P1 桌面增强）
 
 本包包含三个可执行文件：
 
 | 文件 | 作用 |
 |---|---|
-| `ksearchd` | 守护进程：快照、增量覆盖层、inotify、目录对账、查询引擎 |
-| `ksearchctl` | 命令行客户端：`query`（旧快速接口）、`search`（新查询语法）、`status`、`reindex`、`shutdown` |
-| `ksearchgui` | Qt5 图形界面 |
+| `ksearchd` | 守护进程：快照、增量覆盖层、inotify、目录对账、查询引擎、HTTP JSON 接口 |
+| `ksearchctl` | 命令行客户端：搜索/JSON、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
+| `ksearchgui` | Qt5 图形界面（含保存的搜索菜单、导入列表来源显示） |
 
 详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`。
 
-## 这一版新增
+## 阶段 3 新增
+
+- **CLI 稳定 JSON 契约**：`ksearchctl --json ...`（`schema_version=1`），覆盖 `search`/`query`/`status`/`pause`/`resume`/`refresh`/`reindex`/`lists`/`import-efu`/`export-efu`/`saved`/`roots`/`version`；文本输出保持旧格式不变。
+- **HTTP JSON 接口**：默认关闭；`--http-bind 127.0.0.1:8765` 开启回环服务（`/v1/health`、`/v1/status`、`/v1/search`、`/v1/lists`）；可用 `--http-token`/`http_token`/`KSEARCH_HTTP_TOKEN` 设置 Bearer 令牌；非回环绑定必须显式 `--http-allow-remote` 且带令牌，并打印明文传输警告。
+- **暂停/恢复/刷新**：`ksearchctl pause|resume|refresh`；`refresh` 同步完成目录 mtime 对账后返回。
+- **EFU 导入导出**：`import-efu`、`lists`、`unimport-efu`、`export-efu`；导入列表持久化在数据目录 `lists/`，重启自动加载，作为不扫描磁盘的独立内存索引参与查询/过滤/排序，结果来源显示“导入”，字段往返不丢。
+- **保存的搜索（收藏/筛选器共享）**：`ksearchctl saved ...` 与界面菜单“保存的搜索”共享 `~/.config/kylin-search/saved.tsv`。
+- **索引目录管理**：`ksearchctl roots list/add/remove`；`add/remove` 编辑配置文件，重启 `ksearchd` 后生效。
+- **ETP 结论**：阶段 3 不实现也不声称兼容 ETP 线协议（无正式规范、缺少抓包样本），替代接口为 Unix socket 协议、CLI JSON 和回环 HTTP JSON；EFU 可与 Everything 文件列表互导。
+
+## 原有功能（P1/P2）
 
 - **Qt5 界面**：搜索框直接输入查询表达式，结果表格显示名称/路径/大小/修改时间/来源；双击打开，右键打开、定位、复制路径/文件名；托盘、`Ctrl+Alt+F` 全局快捷键、用户级开机自启。
 - **查询语法**：空格 AND、`|` OR、`!` NOT、括号、引号短语、通配符 `*` `?`，以及 `ext:`、`type:`、`size:`、`dm:`、`path:`、`regex:` 过滤和 `sort:`/`order:` 排序。
@@ -64,11 +74,12 @@
 先把三个二进制放在同一个目录，再运行：
 
 ```bash
-# 守护进程四套回归测试（临时目录，不访问真实数据）
+# 守护进程五套回归测试（临时目录，不访问真实数据）
 bash tests/smoke_linux.sh
 bash tests/snapshot_reconcile_linux.sh
 bash tests/query_search_linux.sh
 bash tests/multiroot_config_linux.sh
+bash tests/phase3_api_linux.sh   # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
 
 # 界面测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
@@ -78,7 +89,8 @@ bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉
 ## 已知边界
 
 - 复杂表达式（布尔/通配符/过滤器）会扫描全部条目，简单单词走索引快速路径；结果同时有文件和目录时交替合并显示，可用 `type:file` / `type:dir` 限定；
-- 没有预览面板、筛选侧栏和历史收藏；排序时最多对每类 50,000 个候选排序；
+- 没有预览面板、筛选侧栏和历史记录；已有基于共享文件的“保存的搜索”；排序时最多对每类 50,000 个候选排序；
+- HTTP 接口只读且无 TLS；ETP 未实现，替代接口为 CLI JSON / 回环 HTTP JSON / EFU；
 - 目录结果不带大小/修改时间；
 - 界面只有一个后台查询线程，在途复杂查询不能强制取消；
 - 停机期间原地修改文件内容、不改文件名的情况，目录对账发现不了（运行期间由 inotify 覆盖）；
@@ -88,11 +100,11 @@ bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉
 ## 包内结构
 
 ```
-kylin-search-p1/
+kylin-search-p3/
 ├── ksearchd / ksearchctl / ksearchgui
 ├── README.md
 ├── docs/{ksearchd.md, ksearchgui.md}
-├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
     └── phase2/gui/        # Qt5 界面源码、CMake、Dockerfile、测试

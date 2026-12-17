@@ -10,6 +10,7 @@
 class QAction;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QStandardItemModel;
 class QTableView;
 class QThread;
@@ -74,6 +75,8 @@ private:
     void setupTray();
     void populate();
     void ensureDaemon();
+    void populateSavedMenu();
+    void saveCurrentSearch();
     void sortResults();
     void updateMoreButton();
     int selectedRow() const;
@@ -92,6 +95,7 @@ private:
     QTimer *m_daemonPollTimer = nullptr;
     QToolButton *m_menuButton = nullptr;
     QToolButton *m_moreButton = nullptr;
+    QMenu *m_savedMenu = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_autostartAction = nullptr;
     QAction *m_quitAction = nullptr;

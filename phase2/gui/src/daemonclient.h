@@ -10,6 +10,7 @@ struct SearchResult {
     qint64 size = 0;
     qint64 mtimeNs = 0;
     bool fromDelta = false;
+    bool fromList = false;
     bool isDir = false;
 };
 Q_DECLARE_METATYPE(SearchResult)

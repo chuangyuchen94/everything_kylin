@@ -1,10 +1,14 @@
-# ksearchd：文件搜索守护进程（阶段 1c）
+# ksearchd：文件搜索守护进程（阶段 3）
 
-每用户运行的 `ksearchd` 守护进程 + `ksearchctl` 客户端。在阶段 1b（快照复用、目录对账）之上，这一版增加了：
+每用户运行的 `ksearchd` 守护进程 + `ksearchctl` 客户端。在阶段 1/2 功能之上，阶段 3（v0.4.0）增加了：
 
-- **查询语法与过滤**：布尔（空格 AND、`|` OR、`!` NOT、括号）、引号短语、通配符 `*` `?`，以及 `ext:`、`type:`、`size:`、`dm:`、`path:` 过滤；
-- **目录作为搜索结果**：基础快照里的目录和运行期间新建的目录都能被搜到；
-- **Unicode 小写折叠**：有效 UTF-8 文件名不再只折叠 ASCII。
+- **CLI 稳定 JSON 契约**：`ksearchctl --json ...`（`schema_version=1`），覆盖搜索、状态、索引控制、EFU、保存搜索和目录管理；
+- **HTTP JSON 接口**：默认关闭，只监听回环地址；非回环必须显式 `--http-allow-remote` 并提供 Bearer 令牌；
+- **暂停/恢复/刷新**：`pause`、`resume`、同步的目录对账 `refresh`；
+- **EFU 导入导出**：导入的列表作为独立的非扫描索引并持久化到数据目录，可搜索、可卸载、可导出；
+- **保存的搜索（收藏/筛选器）**：CLI 与界面共享 `~/.config/kylin-search/saved.tsv`；
+- **索引目录管理**：`roots list/add/remove` 查看运行时根目录、编辑配置文件；
+- 原有功能保持不变：查询语法与过滤、目录结果、正则/排序、NFKC 折叠、快照复用、目录对账、多根目录、自启与单实例锁。
 
 ## 查询语法
 
@@ -84,27 +88,123 @@ path = /data/work
 - `ksearchd --uninstall-autostart`：删除该自启动项；
 - 守护进程启动时会在数据目录对 `ksearchd.lock` 加 `flock` 排他锁；同一个数据目录不能同时运行或启动两个守护进程，第二个会立即报错退出。界面自动拉起、用户级自启和手动启动同时发生时，由这把锁保证只有一个进程真正建索引。
 
+## 自动化接口（阶段 3）
+
+### 稳定 JSON 契约
+
+所有 `ksearchctl --json ...` 在 stdout 输出单行 JSON，顶层字段固定：
+
+- `schema_version`：当前为 `1`，只增字段不改语义，破坏性变更必须升版本；
+- `ok`：`true` / `false`；
+- `command`：命令名（本地参数错误时可能省略）；
+- 失败时带 `error` 字符串，退出码非零；
+- 搜索类响应：`query`、`limit`、`threads`、`elapsed_ms`、`count`、`results[]`；每个结果：
+  `name`、`path`（UTF-8，无效字节替换为 U+FFFD）、`path_hex`（原始字节十六进制，可无损还原）、
+  `kind`（`file`/`dir`）、`size`、`mtime_ns`、`source`（`base`/`delta`/`efu`）；
+- `saved run` 响应 `command` 为 `saved-run`，额外带 `saved` 名称；
+- `status` 的 `result` 是强类型对象：数字字段为 JSON 数字、`paused`/`rebuilding`/`http_*` 为布尔；
+  `root[i].*` 聚合为 `root_details[]`，`list[i].*` 聚合为 `lists[]`；`http_bind` 未开启时为 `null`；
+- `import-efu`、`export-efu`、`lists`、`roots`、`saved`、`version` 各有对应的 `command` 和字段，见命令帮助和测试。
+
+文本模式（不加 `--json`）保持阶段 1/2 的输出格式不变。
+
+### HTTP JSON 接口
+
+默认关闭；只在显式设置 `--http-bind <IP:端口>`（或配置 `http_bind`）时启动。
+
+```bash
+ksearchd --config ~/.config/kylin-search/config.ini --http-bind 127.0.0.1:8765
+# 或者使用程序分配端口（实际地址写入 status 的 http_bind，也可看 JSON status）
+ksearchd --config ... --http-bind 127.0.0.1:0
+```
+
+接口（只支持 GET，只读）：
+
+| 路径 | 说明 |
+|---|---|
+| `/v1/health`、`/v1/ping` | 服务与协议版本：`schema_version=1`、`version`、`protocol=1` |
+| `/v1/search?q=<查询>&limit=50&threads=0` | 与 `ksearchctl --json search` 相同的响应结构 |
+| `/v1/status` | 与 `ksearchctl --json status` 相同 |
+| `/v1/lists` | 已导入 EFU 列表 |
+
+`q` 使用 URL 百分号编码（`+` 按空格解释）；错误统一返回 JSON `{"schema_version":1,"ok":false,"error":"..."}` 和相应 4xx 状态码。
+
+安全规则：
+
+- 默认只建议回环地址；
+- 可以用 `--http-token <令牌>`、配置 `http_token` 或环境变量 `KSEARCH_HTTP_TOKEN` 设置令牌（至少 8 个字符）；
+  设置后请求必须带 `Authorization: Bearer <令牌>` 或 `?token=<令牌>`，否则返回 401；
+- 绑定非回环地址必须同时显式加 `--http-allow-remote`（或 `http_allow_remote = true`）**并且**设置令牌，否则守护进程拒绝启动；启动时会打印“明文传输”警告；
+- 令牌不会出现在日志、`status` 或 JSON 响应里。
+
+### 暂停、恢复与刷新
+
+- `ksearchctl pause`：暂停索引更新。watcher 不再读取 inotify 事件（事件留在内核队列），周期对账和自动重建也暂停；查询仍使用当前快照/覆盖层。暂停期间 `refresh`/`reindex` 会被拒绝；
+- `ksearchctl resume`：恢复读取队列事件；若暂停期间队列溢出，恢复后会看到 `IN_Q_OVERFLOW` 并触发重建；
+- `ksearchctl refresh`：立即执行一轮目录 mtime 对账，**等对账完成后**返回（最多 60 秒超时）；状态里 `reconcile_count` 递增；
+- `ksearchctl reindex`：全量重建（异步，`status` 中 `rebuilding` 变回 `false` 且 `reindex_count` 递增即完成）。
+
+### EFU 导入导出
+
+```bash
+ksearchctl import-efu /path/list.efu --name 项目清单
+ksearchctl lists
+ksearchctl search 'type:file 报告'
+ksearchctl export-efu /path/export.efu
+ksearchctl unimport-efu 项目清单
+```
+
+- EFU 格式：UTF-8 CSV，表头 `Filename,Size,Date Modified,Date Created,Attributes`；日期写 Windows FILETIME（100ns 自 1601-01-01 UTC 的十进制整数，0 表示未知）；导入同时兼容 `YYYY/MM/DD HH:MM:SS` 和 `YYYY-MM-DD HH:MM:SS[.小数]`（按 UTC 解释）；`Attributes` 支持十进制或 `0x` 十六进制，`0x10` 为目录、`0x20` 为存档文件；支持 BOM、带引号字段、逗号/引号转义和 CRLF/LF；
+- 导入前完整解析校验，失败不会写入；成功后原始 EFU 复制到 `<data_dir>/lists/<名称十六进制>.efu`，重启自动加载；卸载会删除缓存和内存索引；
+- 导入列表不扫描磁盘、不进入基础快照，是独立的内存索引；它的条目和基础快照/覆盖层一起参与查询、过滤、正则、排序和导出，结果 `source=efu`；
+- 导出包含基础快照、覆盖层和所有导入列表；基础索引的条目没有创建时间，`Date Created` 用修改时间填充；目录属性 `0x10`、文件属性 `0x20`。导入条目的修改时间、创建时间和属性原样保留（往返不丢字段）。非 UTF-8 路径在 EFU 文本里无法无损表示，JSON 里的 `path_hex` 仍保留原始字节。
+
+### 保存的搜索（收藏/筛选器共享）
+
+- `ksearchctl saved list|add <名称> <查询...>|remove <名称>|run <名称>`；
+- 默认文件 `~/.config/kylin-search/saved.tsv`（尊重 `XDG_CONFIG_HOME`；`--saved-file` 或环境变量 `KSEARCH_SAVED_FILE` 可覆盖），格式 `KSSAVED 1` 表头加十六进制名称/查询行；
+- 界面菜单“保存的搜索”读取同一文件，点击即可填入并执行；“保存当前搜索…”写入同一文件；CLI 与界面（以及直接编辑/同步该文件的其他工具）共享同一份收藏/筛选器。
+
+### 索引目录管理
+
+- `ksearchctl roots list [--json]`：从运行中的守护进程读取当前根目录及基础快照信息；
+- `ksearchctl roots add <目录> [--config <文件>]` / `roots remove <目录>`：编辑配置文件（默认 `~/.config/kylin-search/config.ini`），目录会规范化，拒绝重复和删除最后一个根目录；改写会丢失原文件注释；
+- 修改配置文件后需要重启 `ksearchd` 才生效（命令输出会提示）。
+
+### ETP 兼容性结论（阶段 3）
+
+**阶段 3 不实现 ETP 线协议，也不声称兼容 Everything 的 ETP / `es.exe` / EverythingToolbar 等客户端。** 原因：
+
+- ETP 没有公开的正式协议规范，版本和字段行为需要抓包和大量样本验证；当前开发环境没有可用的 Everything 客户端抓包，贸然实现“兼容”会给出不可靠的承诺；
+- 阶段 3 提供的替代自动化接口已经覆盖搜索、状态、列表、导出等需求：Unix socket 行协议（稳定、本地 0600）、`ksearchctl --json` CLI 契约、仅回环/可选令牌的 `/v1` HTTP JSON、EFU 导入导出；
+- 如果后续拿到 Everything 1.4/1.5 的 ETP 服务端抓包和明确的目标客户端清单，可以按抓包结果实现一个默认关闭的 ETP 子集（先做握手/版本与单关键字查询），届时再单独写明兼容的客户端、版本和限制。
+
 ## 已知边界
 
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；
 - 覆盖层不落盘，异常退出后靠“快照 + 启动对账”恢复；
 - watch 添加失败只记日志，不会在之后的 REINDEX 中自动补挂；
-- 单 root；没有内容搜索；复杂查询一次性扫描，没有并行化；
-- 目录大小/修改时间未存储，界面显示为“目录”和“-”。
+- 没有内容全文搜索（阶段 4）；复杂查询一次性扫描，没有并行化；
+- 目录大小/修改时间未存储，界面显示为“目录”和“-”；基础快照导出的目录没有时间字段；
+- HTTP 只读，不提供修改类操作；没有 HTTPS/TLS，非回环绑定必须自行确认网络边界；保存的搜索不自动同步（同一用户同一机器共享文件）；
+- roots 编辑不自动重启守护进程；配置文件重写不保留注释；
+- 导入列表保存在内存，超大 EFU（数百万行）启动时重新解析会占用相应时间和内存。
 
 ## 协议和客户端
 
-Unix socket 行协议：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.4.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
-- `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d> <hex-path>`；
-- `STATUS`、`REINDEX`、`PING`、`SHUTDOWN`。
+- `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；
+- `STATUS`：key=value 行，阶段 3 新增 `paused`、`reconcile_count`、`protocol`、`daemon_version`、`http_*`、`list_count`、`list[i].*`；
+- `PAUSE`、`RESUME`、`REFRESH`、`REINDEX`、`VERSION`、`PING`、`SHUTDOWN`；
+- `LISTS`、`IMPORT <hex-name> <hex-path>`、`UNIMPORT <hex-name>`、`EXPORT`（`OK <n>` + `ENTRY <file|dir> <size> <mtime_ns> <created_ns> <attrs> <hex-path>` + `END`）。
 
 socket 权限 0600；路径和查询文本用十六进制编码。
 
 ## 构建与测试
 
-需要 Rust 1.63 及以上，无第三方 crate 依赖。
+需要 Rust 1.63 及以上，依赖 `regex` 和 `unicode-normalization`（见 `Cargo.toml` / `Cargo.lock`）。
 
 ```bash
 cd source
@@ -119,6 +219,7 @@ bash tests/smoke_linux.sh                 # 阶段 1a 回归
 bash tests/snapshot_reconcile_linux.sh    # 快照复用 + 目录对账回归
 bash tests/query_search_linux.sh          # 查询语法、目录结果、Unicode、动态目录
 bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclude、快照匹配
+bash tests/phase3_api_linux.sh            # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
 ```
 
 ## 麒麟上的用法
@@ -142,8 +243,12 @@ bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclud
 - `src/index.rs`：分段索引引擎（Unicode 折叠、mmap 查询、目录/文件枚举）。
 - `src/query.rs`：查询解析与求值。
 - `src/dirstate.rs`：目录时间状态文件。
-- `src/engine.rs`：基础快照 + 覆盖层、`search`、目录对账、后台重建。
-- `src/inotify.rs`：inotify 监听、目录对账驱动。
+- `src/engine.rs`：基础快照 + 覆盖层 + 导入列表、`search`、目录对账、后台重建、EFU 导出视图。
+- `src/inotify.rs`：inotify 监听、目录对账驱动、暂停/刷新处理。
 - `src/protocol.rs`：十六进制与单行消息。
+- `src/efu.rs`：Everything EFU 解析/写出与 FILETIME 转换。
+- `src/api.rs`：JSON 契约版本、转义、搜索/状态/列表 JSON 构造。
+- `src/http.rs`：HTTP 请求解析、URL 解码与响应构造。
+- `src/saved.rs`：保存的搜索文件读写。
 - `src/bin/ksearchd.rs`、`src/bin/ksearchctl.rs`：守护进程与客户端。
-- `tests/*.sh`：三套端到端回归测试。
+- `tests/*.sh`：五套守护进程端到端回归测试；界面测试在 `phase2/gui/tests/`。

@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::os::raw::{c_int, c_ulong, c_void};
 use std::os::unix::io::RawFd;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -337,6 +338,7 @@ impl Watcher {
 
     /// 执行一轮目录 mtime 对账，把结果应用到增量层，并同步挂/摘 watch。
     pub fn reconcile_once(&mut self, shared: &Arc<Shared>) -> ReconcilePlan {
+        shared.reconcile_count.fetch_add(1, Ordering::Relaxed);
         let mut plan = {
             let engine = read_engine(shared);
             engine.plan_reconcile(&mut self.dir_times, &shared.excludes_bytes)
@@ -418,13 +420,42 @@ impl Watcher {
         let mut buffer = vec![0u8; 64 * 1024];
         let mut last_periodic = Instant::now();
         let mut last_reconcile = Instant::now();
+        let mut was_paused = false;
         loop {
+            if shared.paused.load(Ordering::Relaxed) {
+                if !was_paused {
+                    was_paused = true;
+                    eprintln!("[ksearchd] indexing paused");
+                }
+                // 暂停时不读取 inotify 事件：事件留在内核队列里，恢复后继续处理；
+                // 队列溢出的情况下恢复后会看到 IN_Q_OVERFLOW 并触发重建。
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            if was_paused {
+                was_paused = false;
+                last_periodic = Instant::now();
+                last_reconcile = Instant::now();
+                eprintln!("[ksearchd] indexing resumed");
+            }
+            if shared.refresh_requested.swap(false, Ordering::SeqCst) {
+                let plan = self.reconcile_once(&shared);
+                last_reconcile = Instant::now();
+                shared.refresh_done.fetch_add(1, Ordering::SeqCst);
+                eprintln!(
+                    "[ksearchd] refresh: checked={} dirty={} missing={} new_dirs={}",
+                    plan.checked_dirs,
+                    plan.dirty_dirs,
+                    plan.missing_dirs,
+                    plan.new_dirs.len()
+                );
+            }
             let mut poll_fd = PollFd {
                 fd: self.fd,
                 events: 1, // POLLIN
                 revents: 0,
             };
-            let ready = unsafe { poll(&mut poll_fd, 1, 1000) };
+            let ready = unsafe { poll(&mut poll_fd, 1, 200) };
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -442,6 +473,10 @@ impl Watcher {
                     periodic_secs,
                     reconcile_interval_secs,
                 );
+                continue;
+            }
+            if shared.paused.load(Ordering::Relaxed) {
+                // 暂停命令和 inotify 事件同时到达：不读取事件，留在内核队列里等恢复。
                 continue;
             }
             let count = unsafe { read(self.fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
