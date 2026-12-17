@@ -1384,6 +1384,45 @@ impl Index {
         }
     }
 
+    /// 只遍历基础快照里的文件条目。
+    pub fn for_each_file<F: FnMut(EntryRef<'_>) -> bool>(&self, mut visit: F) {
+        let dir_paths = self.build_dir_paths();
+        for segment in 0..self.segments.len() {
+            let count = self.segments[segment].file_count;
+            for local in 0..count {
+                let dir_id = self.file_dir(segment, local) as usize;
+                let parent_path = dir_paths.get(dir_id).map(Vec::as_slice).unwrap_or(b"");
+                if !visit(EntryRef {
+                    name: self.file_name(segment, local),
+                    parent_path,
+                    is_dir: false,
+                    size: self.file_size(segment, local),
+                    mtime_ns: self.file_mtime_ns(segment, local),
+                }) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 只遍历基础快照里的目录条目（不含 root 自身），带 EntryRef 字段。
+    pub fn for_each_dir_entry<F: FnMut(EntryRef<'_>) -> bool>(&self, mut visit: F) {
+        let dir_paths = self.build_dir_paths();
+        for dir_id in 1..self.dir_count {
+            let parent = self.dir_parent(dir_id) as usize;
+            let parent_path = dir_paths.get(parent).map(Vec::as_slice).unwrap_or(b"");
+            if !visit(EntryRef {
+                name: self.dir_name(dir_id),
+                parent_path,
+                is_dir: true,
+                size: 0,
+                mtime_ns: 0,
+            }) {
+                return;
+            }
+        }
+    }
+
     /// 只遍历基础快照里的目录（不含 root 自身）。
     pub fn for_each_directory<F: FnMut(&[u8], &[u8]) -> bool>(&self, mut visit: F) {
         let dir_paths = self.build_dir_paths();

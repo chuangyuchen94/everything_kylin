@@ -506,6 +506,39 @@ pub fn evaluate(
     }
 }
 
+/// 保守估计表达式是否可能匹配文件/目录，用于跳过明显不可能命中的扫描。
+pub fn possible_kinds(expr: &Expr) -> (bool, bool) {
+    match expr {
+        Expr::Term(_) => (true, true),
+        Expr::Filter(Filter::Ext(_)) | Expr::Filter(Filter::Size { .. }) | Expr::Filter(Filter::Modified { .. }) => {
+            (true, false)
+        }
+        Expr::Filter(Filter::Type { files, dirs }) => (*files, *dirs),
+        Expr::Filter(Filter::Path(_)) => (true, true),
+        Expr::Not(_) => (true, true),
+        Expr::And(items) => {
+            let mut files = true;
+            let mut dirs = true;
+            for item in items {
+                let (f, d) = possible_kinds(item);
+                files = files && f;
+                dirs = dirs && d;
+            }
+            (files, dirs)
+        }
+        Expr::Or(items) => {
+            let mut files = false;
+            let mut dirs = false;
+            for item in items {
+                let (f, d) = possible_kinds(item);
+                files = files || f;
+                dirs = dirs || d;
+            }
+            (files, dirs)
+        }
+    }
+}
+
 /// 单个字面量词（无布尔/过滤/通配符）可以走索引的快速子串查询路径。
 pub fn simple_literal(expr: &Expr) -> Option<&str> {
     match expr {

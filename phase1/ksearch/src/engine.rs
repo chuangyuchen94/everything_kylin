@@ -467,14 +467,14 @@ impl Engine {
 
     fn search_simple(&self, literal: &str, limit: usize, threads: usize) -> Vec<QueryHit> {
         let folded = fold_bytes(literal.as_bytes());
-        let mut hits = self
+        let file_hits = self
             .query(literal, QueryMode::Auto, limit, threads)
             .unwrap_or_default();
-        let mut directory_hits: Vec<QueryHit> = Vec::new();
+        let mut dir_hits: Vec<QueryHit> = Vec::new();
 
         if let Some(base) = &self.base {
             base.for_each_directory(|parent, name| {
-                if directory_hits.len() >= limit {
+                if dir_hits.len() >= limit {
                     return false;
                 }
                 if !contains_folded(name, &folded) {
@@ -485,7 +485,7 @@ impl Engine {
                 if self.overlay.shadows(&absolute) {
                     return true;
                 }
-                directory_hits.push(QueryHit {
+                dir_hits.push(QueryHit {
                     path: absolute,
                     size: 0,
                     mtime_ns: 0,
@@ -496,11 +496,14 @@ impl Engine {
             });
         }
         for (path, entry) in &self.overlay.entries {
-            if directory_hits.len() >= limit {
+            if dir_hits.len() >= limit {
                 break;
             }
-            if entry.kind == EntryKind::Dir && entry.meta.is_some() && self.overlay.matches(path, &folded, QueryMode::Auto) {
-                directory_hits.push(QueryHit {
+            if entry.kind == EntryKind::Dir
+                && entry.meta.is_some()
+                && self.overlay.matches(path, &folded, QueryMode::Auto)
+            {
+                dir_hits.push(QueryHit {
                     path: path.clone(),
                     size: 0,
                     mtime_ns: 0,
@@ -510,75 +513,115 @@ impl Engine {
             }
         }
 
-        hits.extend(directory_hits);
-        hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        hits.truncate(limit);
-        hits
+        merge_hits(file_hits, dir_hits, limit)
     }
 
     fn search_scan(&self, expr: &query::Expr, limit: usize) -> Vec<QueryHit> {
-        let mut hits: Vec<QueryHit> = Vec::new();
+        let (want_files, want_dirs) = query::possible_kinds(expr);
+        let mut file_hits: Vec<QueryHit> = Vec::new();
+        let mut dir_hits: Vec<QueryHit> = Vec::new();
+
         if let Some(base) = &self.base {
-            base.for_each_entry(|entry| {
-                if hits.len() >= limit {
-                    return false;
-                }
-                if query::evaluate(
-                    expr,
-                    entry.name,
-                    entry.parent_path,
-                    entry.is_dir,
-                    entry.size,
-                    entry.mtime_ns,
-                ) {
-                    let relative = join_child(entry.parent_path, entry.name);
-                    let absolute = self.absolute_from_relative(&relative);
-                    if !self.overlay.shadows(&absolute) {
-                        hits.push(QueryHit {
-                            path: absolute,
-                            size: entry.size,
-                            mtime_ns: entry.mtime_ns,
-                            from_delta: false,
-                            is_dir: entry.is_dir,
-                        });
+            if want_files {
+                base.for_each_file(|entry| {
+                    if file_hits.len() >= limit {
+                        return false;
                     }
-                }
-                true
-            });
+                    if query::evaluate(expr, entry.name, entry.parent_path, false, entry.size, entry.mtime_ns) {
+                        let relative = join_child(entry.parent_path, entry.name);
+                        let absolute = self.absolute_from_relative(&relative);
+                        if !self.overlay.shadows(&absolute) {
+                            file_hits.push(QueryHit {
+                                path: absolute,
+                                size: entry.size,
+                                mtime_ns: entry.mtime_ns,
+                                from_delta: false,
+                                is_dir: false,
+                            });
+                        }
+                    }
+                    true
+                });
+            }
+            if want_dirs {
+                base.for_each_dir_entry(|entry| {
+                    if dir_hits.len() >= limit {
+                        return false;
+                    }
+                    if query::evaluate(expr, entry.name, entry.parent_path, true, 0, 0) {
+                        let relative = join_child(entry.parent_path, entry.name);
+                        let absolute = self.absolute_from_relative(&relative);
+                        if !self.overlay.shadows(&absolute) {
+                            dir_hits.push(QueryHit {
+                                path: absolute,
+                                size: 0,
+                                mtime_ns: 0,
+                                from_delta: false,
+                                is_dir: true,
+                            });
+                        }
+                    }
+                    true
+                });
+            }
         }
-        if hits.len() < limit {
-            for (path, entry) in &self.overlay.entries {
-                if hits.len() >= limit {
-                    break;
-                }
-                let meta = match entry.meta {
-                    Some(value) => value,
-                    None => continue,
-                };
-                if let Some((parent, name)) = split_parent_name(path) {
-                    if query::evaluate(
-                        expr,
-                        name,
-                        parent,
-                        entry.kind == EntryKind::Dir,
-                        meta.size,
-                        meta.mtime_ns,
-                    ) {
-                        hits.push(QueryHit {
-                            path: path.clone(),
-                            size: meta.size,
-                            mtime_ns: meta.mtime_ns,
-                            from_delta: true,
-                            is_dir: entry.kind == EntryKind::Dir,
-                        });
+
+        for (path, entry) in &self.overlay.entries {
+            let meta = match entry.meta {
+                Some(value) => value,
+                None => continue,
+            };
+            let is_dir = entry.kind == EntryKind::Dir;
+            if (is_dir && (!want_dirs || dir_hits.len() >= limit))
+                || (!is_dir && (!want_files || file_hits.len() >= limit))
+            {
+                continue;
+            }
+            if let Some((parent, name)) = split_parent_name(path) {
+                if query::evaluate(expr, name, parent, is_dir, meta.size, meta.mtime_ns) {
+                    let hit = QueryHit {
+                        path: path.clone(),
+                        size: meta.size,
+                        mtime_ns: meta.mtime_ns,
+                        from_delta: true,
+                        is_dir,
+                    };
+                    if is_dir {
+                        dir_hits.push(hit);
+                    } else {
+                        file_hits.push(hit);
                     }
                 }
             }
         }
-        hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        hits.truncate(limit);
-        hits
+
+        merge_hits(file_hits, dir_hits, limit)
     }
+}
+
+/// 文件和目录分别按路径排序，再交替合并，避免目录（枚举时排在前面）
+/// 把结果上限占满，导致文件一个都看不到。
+fn merge_hits(mut file_hits: Vec<QueryHit>, mut dir_hits: Vec<QueryHit>, limit: usize) -> Vec<QueryHit> {
+    file_hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    dir_hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    file_hits.truncate(limit);
+    dir_hits.truncate(limit);
+    let mut out = Vec::with_capacity(limit.min(file_hits.len() + dir_hits.len()));
+    let (mut fi, mut di) = (0usize, 0usize);
+    while out.len() < limit && (fi < file_hits.len() || di < dir_hits.len()) {
+        if fi < file_hits.len() {
+            out.push(file_hits[fi].clone());
+            fi += 1;
+            if out.len() >= limit {
+                break;
+            }
+        }
+        if di < dir_hits.len() {
+            out.push(dir_hits[di].clone());
+            di += 1;
+        }
+    }
+    out
 }
 
 pub struct ReconcilePlan {
@@ -1245,6 +1288,35 @@ mod tests {
         engine.apply_ops(vec![Op::DeletePrefix(new_dir)]);
         assert!(engine.search("newdir type:dir", 10, 1).unwrap().is_empty());
         assert!(engine.search("inside_new", 10, 1).unwrap().is_empty());
+
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn complex_search_does_not_let_directories_starve_files() {
+        let temp = temp_dir("mix");
+        let root = temp.join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        for i in 1..=5 {
+            fs::create_dir_all(root.join(format!("项目目录{}", i))).unwrap();
+        }
+        make_file(&root.join("项目文件.txt"), b"x");
+        let data = temp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        let engine = Engine::new(root.clone(), snapshot.base, snapshot.base_path);
+
+        let hits = engine.search("项目 | 无关词", 2, 1).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.iter().filter(|hit| hit.is_dir).count(), 1, "结果应同时包含文件和目录");
+        assert_eq!(hits.iter().filter(|hit| !hit.is_dir).count(), 1);
+
+        let dirs = engine.search("type:dir 项目", 10, 1).unwrap();
+        assert_eq!(dirs.len(), 5);
+        assert!(dirs.iter().all(|hit| hit.is_dir));
+        let files = engine.search("type:file 项目", 10, 1).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].is_dir);
 
         fs::remove_dir_all(&temp).unwrap();
     }
