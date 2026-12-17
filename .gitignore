@@ -22,3 +22,6 @@ mail.env
 Thumbs.db
 *.swp
 *~
+
+# Qt 界面本地构建产物
+phase2/gui/build/

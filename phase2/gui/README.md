@@ -1,0 +1,82 @@
+# ksearchgui：Qt5 界面
+
+`ksearchgui` 是 `ksearchd` 的桌面界面，用 Qt5 Widgets 写成，面向麒麟 UKUI 的 X11 会话。
+
+## 功能
+
+- 搜索框：直接输入文件名或查询语法（空格 AND、`|` OR、`!` NOT、引号、通配符，以及 `ext:`、`type:`、`size:`、`dm:`、`path:` 过滤），输入后 60 ms 去抖查询；
+- 结果表格：名称、完整路径、大小、修改时间、来源（基础/增量）；目录行以 `/` 结尾，大小显示“目录”；
+- 双击打开文件；右键菜单：打开、打开所在文件夹、复制路径、复制文件名；
+- 打开所在文件夹优先调用 `gdbus` 的 `org.freedesktop.FileManager1.ShowItems`，失败时退回 `xdg-open` 打开父目录；
+- 全局快捷键 `Ctrl+Alt+F` 显示并聚焦搜索框（X11 抓键）；
+- 系统托盘：点击显示主窗口，菜单提供“显示主窗口”“开机自动启动”“退出”；
+- “开机自动启动”只写用户级 `~/.config/autostart/ksearchgui.desktop`，不写系统目录、不需要 root；
+- 窗口关闭时驻留托盘（托盘不可用时直接退出）；`--hidden` 可在启动时只驻留托盘；
+- `--self-test` 无头模式：不进入事件循环，执行一次查询检查结果模型，可选 `--screenshot` 保存界面截图，用于自动化测试。
+
+## 已知限制
+
+- 搜索在界面线程同步执行；500k 语料下简单查询约几毫秒到十几毫秒，复杂扫描查询会阻塞更久，后续应移到后台线程；
+- 没有预览面板、列排序、筛选侧栏、历史/收藏；
+- 全局快捷键只支持 X11（目标机当前为 X11）；Wayland 下自动禁用并提示；
+- 没有单实例保护，可以启动多个窗口，但守护进程本身是单实例；
+- 运行依赖系统 Qt5 5.12.x 运行库（`libQt5Core/Gui/Widgets`）和 libX11；目标麒麟已带 Qt 5.12.12；
+- 主题跟随 Qt/UKUI，没有自带图标主题回退到绘制图标；fcitx 输入法行为需要在目标机实测。
+
+## 构建（本地 Docker）
+
+界面在 `ubuntu:20.04` + Qt 5.12.8 开发包中构建（glibc 2.31，与麒麟一致），链接时依赖系统 Qt5 运行库。镜像里有 Xvfb、X11 头文件和无头测试所需字体。
+
+```bash
+# 在仓库根目录执行
+bash phase2/gui/build_in_docker.sh
+```
+
+脚本会构建 `ksearch-qt-builder:20.04` 镜像（首次需要 apt 下载），然后在容器里运行 CMake，产物在 `phase2/gui/build/ksearchgui`。
+
+手工等价命令：
+
+```bash
+docker build -t ksearch-qt-builder:20.04 -f phase2/gui/docker/Dockerfile phase2/gui/docker
+docker run --rm -v "$PWD:/work" -w /work/phase2/gui ksearch-qt-builder:20.04 \
+    bash -lc 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)'
+```
+
+## 无头测试（Docker）
+
+在 `ksearch-qt-builder:20.04` 镜像里，把 `ksearchd`、`ksearchctl`、`ksearchgui` 和 `tests/smoke_gui_linux.sh` 放到同一个目录，运行：
+
+```bash
+bash tests/smoke_gui_linux.sh
+```
+
+脚本会启动守护进程、用 Xvfb 运行界面自测，检查带过滤语法的查询和目录结果，并验证截图生成。
+
+## 在麒麟上运行
+
+先启动守护进程：
+
+```bash
+./ksearchd --root ~/bench/everything-corpus-500k \
+    --data-dir ~/bench/ksearch-daemon-data \
+    --socket /tmp/ksearchd-500k.sock &
+```
+
+再启动界面：
+
+```bash
+./ksearchgui --socket /tmp/ksearchd-500k.sock
+```
+
+- 普通启动：显示主窗口；
+- `--hidden`：只驻留托盘（托盘可用时），按 `Ctrl+Alt+F` 或点击托盘图标显示；
+- 默认 socket 是 `$XDG_RUNTIME_DIR/kylin-search.sock`，与守护进程默认值一致时可省略 `--socket`。
+
+## 源码结构
+
+- `src/main.cpp`：参数处理、自测模式和程序入口。
+- `src/daemonclient.{h,cpp}`：Unix socket 客户端，发送 `SEARCH` 并解析 `HIT` 结果。
+- `src/mainwindow.{h,cpp}`：主窗口、结果模型、托盘、自启动、打开/定位。
+- `src/hotkey.{h,cpp}`：X11 `XGrabKey` 全局快捷键。
+- `docker/Dockerfile`：Qt5 构建镜像。
+- `tests/smoke_gui_linux.sh`：无头冒烟测试。

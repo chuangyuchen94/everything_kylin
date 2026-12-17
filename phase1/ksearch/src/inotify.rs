@@ -193,6 +193,7 @@ impl Watcher {
         }
         self.add_watch(directory);
         self.record_dir_times(directory);
+        ops.push(Op::UpsertDir(directory.to_vec()));
         let path = bytes_to_path(directory);
         let entries = match fs::read_dir(&path) {
             Ok(value) => value,

@@ -13,6 +13,8 @@ ksearchctl — 阶段 1 搜索结果查询客户端
 用法:
   ksearchctl [--socket <路径>] query [--mode auto|prefix|substring|scan]
             [--limit 50] [--threads 0] <查询文本...>
+  ksearchctl [--socket <路径>] search [--limit 50] [--threads 0] <查询表达式...>
+            （支持 空格AND、|OR、!NOT、引号、通配符 * ?、ext: type: size: dm: path:）
   ksearchctl [--socket <路径>] status
   ksearchctl [--socket <路径>] reindex
   ksearchctl [--socket <路径>] ping
@@ -79,6 +81,7 @@ ksearchctl — 阶段 1 搜索结果查询客户端
 
         let request = match command {
             "query" => build_query_request(command_args)?,
+            "search" => build_search_request(command_args)?,
             "status" | "reindex" | "ping" | "shutdown" => command.to_uppercase(),
             "" => return Err("缺少子命令".to_string()),
             other => return Err(format!("未知子命令 {}", other)),
@@ -137,6 +140,56 @@ ksearchctl — 阶段 1 搜索结果查询客户端
                 let path = String::from_utf8_lossy(&path_bytes);
                 println!(
                     "{}\t{}\t{}\t{}",
+                    if source == "d" { "delta" } else { "base" },
+                    size,
+                    mtime_ns,
+                    escape_for_terminal(&path)
+                );
+                shown += 1;
+            }
+            eprintln!("共 {} 条结果", declared);
+            if shown != declared {
+                eprintln!("警告: 收到 {} 条，但守护进程声明 {} 条", shown, declared);
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        if command == "search" {
+            let declared: usize = first
+                .strip_prefix("OK ")
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| format!("无法解析守护进程响应: {}", one_line(first)))?;
+            let mut shown = 0usize;
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).map_err(|error| error.to_string())?;
+                if read == 0 {
+                    return Err("响应在 END 之前中断".to_string());
+                }
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line == "END" {
+                    break;
+                }
+                if !line.starts_with("HIT ") {
+                    continue;
+                }
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() != 6 {
+                    continue;
+                }
+                let kind = fields[1];
+                let size = fields[2];
+                let mtime_ns = fields[3];
+                let source = fields[4];
+                let path_bytes = match hex_decode(fields[5]) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
+                let path = String::from_utf8_lossy(&path_bytes);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    kind,
                     if source == "d" { "delta" } else { "base" },
                     size,
                     mtime_ns,
@@ -236,6 +289,53 @@ ksearchctl — 阶段 1 搜索结果查询客户端
             limit,
             threads,
             hex_encode(pattern.as_bytes())
+        ))
+    }
+
+    fn build_search_request(args: &[String]) -> Result<String, String> {
+        let mut limit = "50".to_string();
+        let mut threads = "0".to_string();
+        let mut query_parts: Vec<String> = Vec::new();
+        let mut index = 0usize;
+        while index < args.len() {
+            let argument = &args[index];
+            if argument == "--limit" {
+                limit = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--limit 后面缺少值".to_string())?
+                    .clone();
+                index += 2;
+            } else if let Some(value) = argument.strip_prefix("--limit=") {
+                limit = value.to_string();
+                index += 1;
+            } else if argument == "--threads" {
+                threads = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--threads 后面缺少值".to_string())?
+                    .clone();
+                index += 2;
+            } else if let Some(value) = argument.strip_prefix("--threads=") {
+                threads = value.to_string();
+                index += 1;
+            } else if argument.starts_with("--") {
+                return Err(format!("未知参数 {}", argument));
+            } else {
+                query_parts.push(argument.clone());
+                index += 1;
+            }
+        }
+        if query_parts.is_empty() {
+            return Err("search 需要查询表达式".to_string());
+        }
+        let query = query_parts.join(" ");
+        if limit.contains(char::is_whitespace) || threads.contains(char::is_whitespace) {
+            return Err("--limit/--threads 不能包含空白".to_string());
+        }
+        Ok(format!(
+            "SEARCH {} {} {}",
+            limit,
+            threads,
+            hex_encode(query.as_bytes())
         ))
     }
 }

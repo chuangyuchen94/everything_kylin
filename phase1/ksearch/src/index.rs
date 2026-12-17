@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"KYLNP2IX";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER_LEN: usize = 104;
 
 // 索引文件头里的四个全局信息段
@@ -256,8 +256,25 @@ fn os_bytes(value: &OsStr) -> Vec<u8> {
     value.to_string_lossy().as_bytes().to_vec()
 }
 
-pub(crate) fn fold_ascii(input: &[u8]) -> Vec<u8> {
-    input.iter().map(|b| b.to_ascii_lowercase()).collect()
+/// 对有效 UTF-8 做 Unicode 小写折叠（to_lowercase，包含多数非 ASCII 字符）；
+/// 非法 UTF-8 的文件名退回 ASCII 小写，保证仍可索引和查询。
+/// 注意：不做 NFC/NFD 规范化，也不处理 ß→ss 这类完整 casefold 特例。
+pub(crate) fn fold_bytes(input: &[u8]) -> Vec<u8> {
+    if input.is_ascii() {
+        return input.iter().map(|b| b.to_ascii_lowercase()).collect();
+    }
+    match std::str::from_utf8(input) {
+        Ok(text) => {
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+            out.into_bytes()
+        }
+        Err(_) => input.iter().map(|b| b.to_ascii_lowercase()).collect(),
+    }
 }
 
 fn system_time_to_ns(time: SystemTime) -> i64 {
@@ -427,7 +444,7 @@ fn flush_segment<W: Write>(
 ) -> Result<(SegmentMeta, f64, f64, usize, usize), String> {
     let file_count = files.len();
     let trigger_started = Instant::now();
-    let folded: Vec<Vec<u8>> = files.iter().map(|file| fold_ascii(&file.name)).collect();
+    let folded: Vec<Vec<u8>> = files.iter().map(|file| fold_bytes(&file.name)).collect();
     let (gram_entries, gram_postings, posting_count) = build_trigrams(&folded);
     let trigram_ms = trigger_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -810,6 +827,14 @@ fn expected_len(count: usize, item: usize) -> Result<usize, String> {
         .ok_or_else(|| "索引段长度溢出".to_string())
 }
 
+pub struct EntryRef<'a> {
+    pub name: &'a [u8],
+    pub parent_path: &'a [u8],
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
 pub struct Index {
     backing: Backing,
     file_count: usize,
@@ -1062,7 +1087,7 @@ impl Index {
     }
 
     fn file_contains_folded(&self, segment: usize, id: usize, needle: &[u8]) -> bool {
-        contains_ascii_folded(self.file_name(segment, id), needle)
+        contains_folded(self.file_name(segment, id), needle)
     }
 
     pub fn query(
@@ -1078,7 +1103,7 @@ impl Index {
                 method: "empty",
             });
         }
-        let folded = fold_ascii(pattern.as_bytes());
+        let folded = fold_bytes(pattern.as_bytes());
         match mode {
             QueryMode::Prefix => Ok(self.query_prefix(&folded, limit)),
             QueryMode::Scan => self.query_scan(&folded, limit, threads),
@@ -1307,16 +1332,7 @@ impl Index {
         })
     }
 
-    /// 对给定的一组“相对 root 的目录路径”（根目录为空字节串，子目录以 `/` 开头），
-    /// 返回这些目录在基础快照里直接包含的文件名。用于目录对账时计算差集。
-    pub fn children_for_directories(
-        &self,
-        wanted_relative_dirs: &HashSet<Vec<u8>>,
-    ) -> HashMap<Vec<u8>, Vec<Vec<u8>>> {
-        let mut result: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
-        if wanted_relative_dirs.is_empty() {
-            return result;
-        }
+    fn build_dir_paths(&self) -> Vec<Vec<u8>> {
         let mut dir_paths: Vec<Vec<u8>> = Vec::with_capacity(self.dir_count);
         dir_paths.push(Vec::new());
         for dir_id in 1..self.dir_count {
@@ -1330,6 +1346,67 @@ impl Index {
             path.extend_from_slice(self.dir_name(dir_id));
             dir_paths.push(path);
         }
+        dir_paths
+    }
+
+    /// 遍历基础快照里的所有条目（目录在前、文件在后）；visitor 返回 false 时提前停止。
+    /// parent_path 是相对 root 的父目录路径（根目录为空字节串，子目录以 `/` 开头）。
+    pub fn for_each_entry<F: FnMut(EntryRef<'_>) -> bool>(&self, mut visit: F) {
+        let dir_paths = self.build_dir_paths();
+        for dir_id in 1..self.dir_count {
+            let parent = self.dir_parent(dir_id) as usize;
+            let parent_path = dir_paths.get(parent).map(Vec::as_slice).unwrap_or(b"");
+            if !visit(EntryRef {
+                name: self.dir_name(dir_id),
+                parent_path,
+                is_dir: true,
+                size: 0,
+                mtime_ns: 0,
+            }) {
+                return;
+            }
+        }
+        for segment in 0..self.segments.len() {
+            let count = self.segments[segment].file_count;
+            for local in 0..count {
+                let dir_id = self.file_dir(segment, local) as usize;
+                let parent_path = dir_paths.get(dir_id).map(Vec::as_slice).unwrap_or(b"");
+                if !visit(EntryRef {
+                    name: self.file_name(segment, local),
+                    parent_path,
+                    is_dir: false,
+                    size: self.file_size(segment, local),
+                    mtime_ns: self.file_mtime_ns(segment, local),
+                }) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 只遍历基础快照里的目录（不含 root 自身）。
+    pub fn for_each_directory<F: FnMut(&[u8], &[u8]) -> bool>(&self, mut visit: F) {
+        let dir_paths = self.build_dir_paths();
+        for dir_id in 1..self.dir_count {
+            let parent = self.dir_parent(dir_id) as usize;
+            let parent_path = dir_paths.get(parent).map(Vec::as_slice).unwrap_or(b"");
+            if !visit(parent_path, self.dir_name(dir_id)) {
+                return;
+            }
+        }
+    }
+
+    /// 对给定的一组“相对 root 的目录路径”（根目录为空字节串，子目录以 `/` 开头），
+    /// 返回这些目录在基础快照里直接包含的文件名。用于目录对账时计算差集。
+    pub fn children_for_directories(
+        &self,
+        wanted_relative_dirs: &HashSet<Vec<u8>>,
+    ) -> HashMap<Vec<u8>, Vec<Vec<u8>>> {
+        let mut result: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+        if wanted_relative_dirs.is_empty() {
+            return result;
+        }
+        let dir_paths = self.build_dir_paths();
         let mut wanted_ids: HashSet<usize> = HashSet::new();
         for (dir_id, path) in dir_paths.iter().enumerate() {
             if wanted_relative_dirs.contains(path.as_slice()) {
@@ -1380,31 +1457,41 @@ impl Index {
     }
 }
 
-pub(crate) fn contains_ascii_folded(haystack: &[u8], folded_needle: &[u8]) -> bool {
+pub(crate) fn contains_folded(haystack: &[u8], folded_needle: &[u8]) -> bool {
     if folded_needle.is_empty() {
         return true;
     }
-    if folded_needle.len() > haystack.len() {
-        return false;
-    }
-    let first = folded_needle[0];
-    let last_start = haystack.len() - folded_needle.len();
-    for start in 0..=last_start {
-        if haystack[start].to_ascii_lowercase() != first {
-            continue;
+    if haystack.is_ascii() {
+        // 纯 ASCII 文件名走无分配快路径，短查询扫描时差别明显。
+        if folded_needle.len() > haystack.len() {
+            return false;
         }
-        let mut matched = true;
-        for offset in 1..folded_needle.len() {
-            if haystack[start + offset].to_ascii_lowercase() != folded_needle[offset] {
-                matched = false;
-                break;
+        let first = folded_needle[0];
+        let last_start = haystack.len() - folded_needle.len();
+        for start in 0..=last_start {
+            if haystack[start].to_ascii_lowercase() != first {
+                continue;
+            }
+            let mut matched = true;
+            for offset in 1..folded_needle.len() {
+                if haystack[start + offset].to_ascii_lowercase() != folded_needle[offset] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
             }
         }
-        if matched {
-            return true;
-        }
+        return false;
     }
-    false
+    let folded = fold_bytes(haystack);
+    if folded_needle.len() > folded.len() {
+        return false;
+    }
+    folded
+        .windows(folded_needle.len())
+        .any(|window| window == folded_needle)
 }
 
 #[cfg(test)]
@@ -1427,11 +1514,14 @@ mod tests {
 
     #[test]
     fn folded_contains() {
-        assert!(contains_ascii_folded(b"Alpha_Report.txt", b"report"));
-        assert!(contains_ascii_folded(b"Alpha_Report.txt", b"alpha"));
-        assert!(!contains_ascii_folded(b"Alpha_Report.txt", b"beta"));
-        assert!(!contains_ascii_folded(b"abc", b"abcd"));
-        assert!(contains_ascii_folded("项目报告.docx".as_bytes(), "报告".as_bytes()));
+        assert!(contains_folded(b"Alpha_Report.txt", b"report"));
+        assert!(contains_folded(b"Alpha_Report.txt", b"alpha"));
+        assert!(!contains_folded(b"Alpha_Report.txt", b"beta"));
+        assert!(!contains_folded(b"abc", b"abcd"));
+        assert!(contains_folded("项目报告.docx".as_bytes(), "报告".as_bytes()));
+        assert_eq!(fold_bytes("ÄPFEL_Report.TXT".as_bytes()), "äpfel_report.txt".as_bytes());
+        assert!(contains_folded("ÄPFEL_Report.TXT".as_bytes(), "äpfel".as_bytes()));
+        assert!(contains_folded("Straße.txt".as_bytes(), "straße".as_bytes()));
     }
 
     #[test]

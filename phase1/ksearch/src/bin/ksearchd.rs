@@ -249,6 +249,43 @@ ksearchd — 阶段 1 文件搜索守护进程（每用户一个）
                     }
                     writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
+                "SEARCH" => {
+                    if parts.len() != 4 {
+                        return Err("用法: SEARCH <limit> <threads> <hex-query>".to_string());
+                    }
+                    let limit: usize = parts[1]
+                        .parse()
+                        .map_err(|_| "limit 必须是整数".to_string())?;
+                    if limit == 0 || limit > 100_000 {
+                        return Err("limit 取值范围为 1..100000".to_string());
+                    }
+                    let requested_threads: usize = parts[2]
+                        .parse()
+                        .map_err(|_| "threads 必须是非负整数".to_string())?;
+                    let threads = resolve_threads(requested_threads);
+                    let query_bytes = hex_decode(parts[3])?;
+                    let query = String::from_utf8(query_bytes)
+                        .map_err(|_| "查询文本必须是 UTF-8".to_string())?;
+                    let hits = {
+                        let engine = read_engine(&shared);
+                        engine.search(&query, limit, threads)?
+                    };
+                    shared.queries.fetch_add(1, Ordering::Relaxed);
+                    writeln!(writer, "OK {}", hits.len()).map_err(|error| error.to_string())?;
+                    for hit in &hits {
+                        writeln!(
+                            writer,
+                            "HIT {} {} {} {} {}",
+                            if hit.is_dir { "dir" } else { "file" },
+                            hit.size,
+                            hit.mtime_ns,
+                            if hit.from_delta { "d" } else { "b" },
+                            hex_encode(&hit.path)
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    writeln!(writer, "END").map_err(|error| error.to_string())?;
+                }
                 "STATUS" => {
                     writeln!(writer, "OK").map_err(|error| error.to_string())?;
                     for line in status_lines(&shared) {

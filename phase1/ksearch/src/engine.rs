@@ -1,7 +1,8 @@
 use crate::dirstate::{build_dir_state, load_dir_state, times_from_metadata, DirTimes};
 use crate::index::{
-    build_index_excluding, contains_ascii_folded, fold_ascii, Index, QueryMode,
+    build_index_excluding, contains_folded, fold_bytes, Index, QueryMode,
 };
+use crate::query;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,12 +23,20 @@ pub struct QueryHit {
     pub size: u64,
     pub mtime_ns: i64,
     pub from_delta: bool,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
 }
 
 #[derive(Clone)]
 struct DeltaEntry {
     meta: Option<FileMeta>,
     seq: u64,
+    kind: EntryKind,
 }
 
 #[derive(Clone)]
@@ -78,6 +87,22 @@ impl Overlay {
             DeltaEntry {
                 meta: Some(meta),
                 seq: self.seq,
+                kind: EntryKind::File,
+            },
+        );
+    }
+
+    pub fn upsert_dir(&mut self, path: Vec<u8>) {
+        self.seq = self.seq.saturating_add(1);
+        self.entries.insert(
+            path,
+            DeltaEntry {
+                meta: Some(FileMeta {
+                    size: 0,
+                    mtime_ns: 0,
+                }),
+                seq: self.seq,
+                kind: EntryKind::Dir,
             },
         );
     }
@@ -89,6 +114,7 @@ impl Overlay {
             DeltaEntry {
                 meta: None,
                 seq: self.seq,
+                kind: EntryKind::File,
             },
         );
     }
@@ -102,6 +128,15 @@ impl Overlay {
         }
         self.entries
             .retain(|path, _| path.as_slice() != directory && !path.starts_with(&prefix));
+        // 目录本身也要有一条精确墓碑，否则 base 里的同名目录会继续出现在结果里。
+        self.entries.insert(
+            directory.to_vec(),
+            DeltaEntry {
+                meta: None,
+                seq: self.seq,
+                kind: EntryKind::Dir,
+            },
+        );
         self.prefix_deletes.push(PrefixDelete {
             prefix,
             seq: self.seq,
@@ -158,15 +193,9 @@ impl Overlay {
         }
         let name = file_name_component(path);
         match mode {
-            QueryMode::Prefix => {
-                name.len() >= folded_query.len()
-                    && name[..folded_query.len()]
-                        .iter()
-                        .zip(folded_query.iter())
-                        .all(|(left, right)| left.to_ascii_lowercase() == *right)
-            }
+            QueryMode::Prefix => fold_bytes(name).starts_with(folded_query),
             QueryMode::Auto | QueryMode::Substring | QueryMode::Scan => {
-                contains_ascii_folded(name, folded_query)
+                contains_folded(name, folded_query)
             }
         }
     }
@@ -296,6 +325,7 @@ pub fn stat_regular_file(path: &Path) -> Option<FileMeta> {
 #[derive(Debug)]
 pub enum Op {
     Upsert(Vec<u8>, FileMeta),
+    UpsertDir(Vec<u8>),
     Delete(Vec<u8>),
     DeletePrefix(Vec<u8>),
 }
@@ -338,6 +368,7 @@ impl Engine {
                     // 这里不需要移除 prefix_delete，因为 base 过滤和覆盖层扫描是分开进行的。
                     self.overlay.upsert(path, meta);
                 }
+                Op::UpsertDir(path) => self.overlay.upsert_dir(path),
                 Op::Delete(path) => self.overlay.delete(path),
                 Op::DeletePrefix(path) => self.overlay.delete_prefix(&path),
             }
@@ -354,7 +385,7 @@ impl Engine {
         if pattern.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let folded = fold_ascii(pattern.as_bytes());
+        let folded = fold_bytes(pattern.as_bytes());
         let mut hits: Vec<QueryHit> = Vec::new();
 
         if let Some(base) = &self.base {
@@ -381,6 +412,7 @@ impl Engine {
                         size: base.file_size(hit.segment as usize, hit.id as usize),
                         mtime_ns: base.file_mtime_ns(hit.segment as usize, hit.id as usize),
                         from_delta: false,
+                        is_dir: false,
                     });
                 }
                 if hits.len() >= limit || returned < fetch || fetch >= cap {
@@ -396,12 +428,16 @@ impl Engine {
 
         for (path, entry) in &self.overlay.entries {
             if let Some(meta) = entry.meta {
+                if entry.kind != EntryKind::File {
+                    continue;
+                }
                 if self.overlay.matches(path, &folded, mode) {
                     hits.push(QueryHit {
                         path: path.clone(),
                         size: meta.size,
                         mtime_ns: meta.mtime_ns,
                         from_delta: true,
+                        is_dir: false,
                     });
                 }
             }
@@ -410,6 +446,138 @@ impl Engine {
         hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         hits.truncate(limit);
         Ok(hits)
+    }
+
+    /// 新查询语法入口：解析布尔/通配符/过滤器表达式，结果同时包含文件和目录。
+    pub fn search(
+        &self,
+        query_text: &str,
+        limit: usize,
+        threads: usize,
+    ) -> Result<Vec<QueryHit>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let expr = query::parse_query(query_text)?;
+        if let Some(literal) = query::simple_literal(&expr) {
+            return Ok(self.search_simple(literal, limit, threads));
+        }
+        Ok(self.search_scan(&expr, limit))
+    }
+
+    fn search_simple(&self, literal: &str, limit: usize, threads: usize) -> Vec<QueryHit> {
+        let folded = fold_bytes(literal.as_bytes());
+        let mut hits = self
+            .query(literal, QueryMode::Auto, limit, threads)
+            .unwrap_or_default();
+        let mut directory_hits: Vec<QueryHit> = Vec::new();
+
+        if let Some(base) = &self.base {
+            base.for_each_directory(|parent, name| {
+                if directory_hits.len() >= limit {
+                    return false;
+                }
+                if !contains_folded(name, &folded) {
+                    return true;
+                }
+                let relative = join_child(parent, name);
+                let absolute = self.absolute_from_relative(&relative);
+                if self.overlay.shadows(&absolute) {
+                    return true;
+                }
+                directory_hits.push(QueryHit {
+                    path: absolute,
+                    size: 0,
+                    mtime_ns: 0,
+                    from_delta: false,
+                    is_dir: true,
+                });
+                true
+            });
+        }
+        for (path, entry) in &self.overlay.entries {
+            if directory_hits.len() >= limit {
+                break;
+            }
+            if entry.kind == EntryKind::Dir && entry.meta.is_some() && self.overlay.matches(path, &folded, QueryMode::Auto) {
+                directory_hits.push(QueryHit {
+                    path: path.clone(),
+                    size: 0,
+                    mtime_ns: 0,
+                    from_delta: true,
+                    is_dir: true,
+                });
+            }
+        }
+
+        hits.extend(directory_hits);
+        hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        hits.truncate(limit);
+        hits
+    }
+
+    fn search_scan(&self, expr: &query::Expr, limit: usize) -> Vec<QueryHit> {
+        let mut hits: Vec<QueryHit> = Vec::new();
+        if let Some(base) = &self.base {
+            base.for_each_entry(|entry| {
+                if hits.len() >= limit {
+                    return false;
+                }
+                if query::evaluate(
+                    expr,
+                    entry.name,
+                    entry.parent_path,
+                    entry.is_dir,
+                    entry.size,
+                    entry.mtime_ns,
+                ) {
+                    let relative = join_child(entry.parent_path, entry.name);
+                    let absolute = self.absolute_from_relative(&relative);
+                    if !self.overlay.shadows(&absolute) {
+                        hits.push(QueryHit {
+                            path: absolute,
+                            size: entry.size,
+                            mtime_ns: entry.mtime_ns,
+                            from_delta: false,
+                            is_dir: entry.is_dir,
+                        });
+                    }
+                }
+                true
+            });
+        }
+        if hits.len() < limit {
+            for (path, entry) in &self.overlay.entries {
+                if hits.len() >= limit {
+                    break;
+                }
+                let meta = match entry.meta {
+                    Some(value) => value,
+                    None => continue,
+                };
+                if let Some((parent, name)) = split_parent_name(path) {
+                    if query::evaluate(
+                        expr,
+                        name,
+                        parent,
+                        entry.kind == EntryKind::Dir,
+                        meta.size,
+                        meta.mtime_ns,
+                    ) {
+                        hits.push(QueryHit {
+                            path: path.clone(),
+                            size: meta.size,
+                            mtime_ns: meta.mtime_ns,
+                            from_delta: true,
+                            is_dir: entry.kind == EntryKind::Dir,
+                        });
+                    }
+                }
+            }
+        }
+        hits.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        hits.truncate(limit);
+        hits
     }
 }
 
@@ -440,6 +608,7 @@ fn scan_new_tree(
     if !dirs.contains_key(directory) {
         dirs.insert(directory.to_vec(), times_from_metadata(&metadata));
         new_dirs.push(directory.to_vec());
+        ops.push(Op::UpsertDir(directory.to_vec()));
     } else {
         return;
     }
@@ -925,7 +1094,8 @@ mod tests {
         overlay.delete(b"/r/old2.txt".to_vec());
         overlay.delete_prefix(b"/r/gone");
         overlay.prune(cutoff);
-        assert_eq!(overlay.len(), 3);
+        // 目录删除除了前缀记录，还会补一条目录自身的精确墓碑
+        assert_eq!(overlay.len(), 4);
         assert_eq!(overlay.live_entries(), 1);
         assert_eq!(overlay.prefix_deletes(), 1);
     }
@@ -1017,6 +1187,64 @@ mod tests {
         assert!(empty_snapshot.base.is_none());
         let loaded_empty = load_latest_snapshot(&empty_data).expect("空目录快照应可加载");
         assert!(loaded_empty.base.is_none());
+
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn search_supports_directories_filters_and_unicode() {
+        let temp = temp_dir("search");
+        let root = temp.join("corpus");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("报告文件夹")).unwrap();
+        make_file(&root.join("报告.pdf"), b"x");
+        make_file(&root.join("sub").join("项目报告.docx"), b"x");
+        make_file(&root.join("notes.txt"), b"x");
+        make_file(&root.join("ÄPFEL.txt"), b"x");
+        make_file(&root.join("big.pdf"), &vec![0u8; 2048]);
+        make_file(&root.join("报告文件夹").join("inside.txt"), b"x");
+        let data = temp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        let mut engine = Engine::new(root.clone(), snapshot.base, snapshot.base_path);
+
+        let hits = engine.search("报告", 10, 1).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().any(|hit| hit.is_dir && hit.path.ends_with("报告文件夹".as_bytes())));
+        assert_eq!(hits.iter().filter(|hit| hit.is_dir).count(), 1);
+
+        let dirs = engine.search("type:dir 报告", 10, 1).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].is_dir);
+
+        let pdf = engine.search("ext:pdf 报告", 10, 1).unwrap();
+        assert_eq!(pdf.len(), 1);
+        assert!(pdf[0].path.ends_with(b"/\xe6\x8a\xa5\xe5\x91\x8a.pdf"));
+
+        let big = engine.search("ext:pdf size:>1k", 10, 1).unwrap();
+        assert_eq!(big.len(), 1);
+        assert!(big[0].path.ends_with(b"big.pdf"));
+
+        let unicode = engine.search("äpfel", 10, 1).unwrap();
+        assert_eq!(unicode.len(), 1);
+        assert!(unicode[0].path.ends_with(b"\xc3\x84PFEL.txt"));
+
+        // 运行期间新增的目录和文件进入覆盖层后也应能被搜索
+        let root_bytes = normalize_root_bytes(&root);
+        let new_dir = join_child(&root_bytes, b"newdir");
+        let inside = join_child(&new_dir, b"inside_new.txt");
+        engine.apply_ops(vec![
+            Op::UpsertDir(new_dir.clone()),
+            Op::Upsert(inside, FileMeta { size: 3, mtime_ns: 1 }),
+        ]);
+        let new_dirs = engine.search("newdir type:dir", 10, 1).unwrap();
+        assert_eq!(new_dirs.len(), 1);
+        assert!(new_dirs[0].from_delta && new_dirs[0].is_dir);
+        assert_eq!(engine.search("inside_new", 10, 1).unwrap().len(), 1);
+
+        engine.apply_ops(vec![Op::DeletePrefix(new_dir)]);
+        assert!(engine.search("newdir type:dir", 10, 1).unwrap().is_empty());
+        assert!(engine.search("inside_new", 10, 1).unwrap().is_empty());
 
         fs::remove_dir_all(&temp).unwrap();
     }
