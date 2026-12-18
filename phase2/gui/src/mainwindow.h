@@ -2,17 +2,22 @@
 
 #include <QElapsedTimer>
 #include <QMainWindow>
+#include <QStringList>
 #include <QSystemTrayIcon>
 #include <QVector>
 
 #include "daemonclient.h"
 
 class QAction;
+class QComboBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
 class QMenu;
 class QStandardItemModel;
 class QTableView;
+class QTextBrowser;
 class QThread;
 class QTimer;
 class QToolButton;
@@ -62,6 +67,14 @@ private slots:
     void onDoubleClicked(const QModelIndex &index);
     void onContextMenu(const QPoint &position);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
+    void onFiltersChanged();
+    void clearFilters();
+    void onHistoryClicked(QListWidgetItem *item);
+    void clearHistory();
+    void updatePreview();
+    void showProperties();
+    void moveSelectedToTrash();
+    void deleteSelectedPermanently();
     void openSelected();
     void revealSelected();
     void copySelectedPath();
@@ -80,6 +93,12 @@ private:
     void showContentCoverage();
     void sortResults();
     void updateMoreButton();
+    void refreshHistoryList();
+    void addHistoryEntry(const QString &query);
+    void resetFilterControls();
+    QString effectiveQuery() const;
+    QStringList filterTokens() const;
+    void refreshAfterMutation();
     int selectedRow() const;
     void openPath(const QString &path);
     void revealPath(const QString &path);
@@ -91,6 +110,12 @@ private:
     QLineEdit *m_search = nullptr;
     QTableView *m_table = nullptr;
     QStandardItemModel *m_model = nullptr;
+    QTextBrowser *m_preview = nullptr;
+    QComboBox *m_typeFilter = nullptr;
+    QComboBox *m_sizeFilter = nullptr;
+    QComboBox *m_timeFilter = nullptr;
+    QLineEdit *m_extFilter = nullptr;
+    QListWidget *m_historyList = nullptr;
     QLabel *m_status = nullptr;
     QTimer *m_debounce = nullptr;
     QTimer *m_daemonPollTimer = nullptr;

@@ -8,25 +8,35 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QDate>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
 #include <QInputDialog>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMap>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
 #include <QProcess>
+#include <QPushButton>
+#include <QRegExp>
 #include <QSignalBlocker>
 #include <QSaveFile>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QThread>
 #include <QStandardItemModel>
@@ -34,6 +44,7 @@
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
 #include <QTableView>
+#include <QTextBrowser>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolButton>
@@ -169,6 +180,166 @@ bool saveSavedSearches(const QVector<SavedEntry> &items)
     return file.commit();
 }
 
+QString sourceLabel(const SearchResult &result)
+{
+    if (result.fromList) {
+        return QStringLiteral("导入");
+    }
+    if (result.fromDelta) {
+        return QStringLiteral("增量");
+    }
+    return QStringLiteral("基础");
+}
+
+QString historyFilePath()
+{
+    const QByteArray overridePath = qgetenv("KSEARCH_HISTORY_FILE");
+    if (!overridePath.isEmpty()) {
+        return QString::fromLocal8Bit(overridePath);
+    }
+    const QByteArray xdgConfig = qgetenv("XDG_CONFIG_HOME");
+    QString base;
+    if (!xdgConfig.isEmpty()) {
+        base = QString::fromLocal8Bit(xdgConfig);
+    } else {
+        base = QDir::homePath() + QStringLiteral("/.config");
+    }
+    return base + QStringLiteral("/kylin-search/history.tsv");
+}
+
+QStringList loadHistory()
+{
+    QStringList items;
+    QFile file(historyFilePath());
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return items;
+    }
+    QTextStream in(&file);
+    in.setCodec("UTF-8");
+    if (in.readLine() != QStringLiteral("KSHISTORY 1")) {
+        return items;
+    }
+    while (!in.atEnd()) {
+        const QString line = in.readLine().trimmed();
+        if (line.isEmpty()) {
+            continue;
+        }
+        bool ok = false;
+        const QByteArray bytes = DaemonClient::hexDecode(line.toLatin1(), &ok);
+        if (ok) {
+            items.append(QString::fromUtf8(bytes));
+        }
+    }
+    return items;
+}
+
+bool saveHistory(const QStringList &items)
+{
+    const QString path = historyFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    QTextStream out(&file);
+    out.setCodec("UTF-8");
+    out << "KSHISTORY 1\n";
+    for (const QString &item : items) {
+        out << QString::fromLatin1(DaemonClient::hexEncode(item.toUtf8())) << '\n';
+    }
+    out.flush();
+    return file.commit();
+}
+
+bool movePathToTrash(const QString &path, QString *error)
+{
+    const QFileInfo info(path);
+    if (!info.exists()) {
+        if (error) *error = QStringLiteral("文件或目录不存在");
+        return false;
+    }
+    QString dataHome = QString::fromLocal8Bit(qgetenv("XDG_DATA_HOME"));
+    if (dataHome.isEmpty()) {
+        dataHome = QDir::homePath() + QStringLiteral("/.local/share");
+    }
+    const QString filesDir = dataHome + QStringLiteral("/Trash/files");
+    const QString infoDir = dataHome + QStringLiteral("/Trash/info");
+    if (!QDir().mkpath(filesDir) || !QDir().mkpath(infoDir)) {
+        if (error) *error = QStringLiteral("无法创建回收站目录");
+        return false;
+    }
+    const QString baseName = info.fileName().isEmpty() ? QStringLiteral("item") : info.fileName();
+    QString name = baseName;
+    int counter = 1;
+    while (QFileInfo::exists(filesDir + QLatin1Char('/') + name)
+           || QFileInfo::exists(infoDir + QLatin1Char('/') + name + QStringLiteral(".trashinfo"))) {
+        name = baseName + QLatin1Char('.') + QString::number(counter++);
+    }
+    const QString targetPath = filesDir + QLatin1Char('/') + name;
+    const QString infoPath = infoDir + QLatin1Char('/') + name + QStringLiteral(".trashinfo");
+    QFile infoFile(infoPath);
+    if (!infoFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (error) *error = QStringLiteral("无法写入回收站信息文件");
+        return false;
+    }
+    const QByteArray encodedPath = QUrl::toPercentEncoding(info.absoluteFilePath(), QByteArray("/"));
+    QTextStream out(&infoFile);
+    out.setCodec("UTF-8");
+    out << "[Trash Info]\nPath=" << QString::fromLatin1(encodedPath) << '\n'
+        << "DeletionDate=" << QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss"))
+        << '\n';
+    out.flush();
+    infoFile.close();
+    if (!QFile::rename(info.absoluteFilePath(), targetPath)) {
+        bool copied = false;
+        if (info.isFile()) {
+            copied = QFile::copy(info.absoluteFilePath(), targetPath);
+            if (copied) {
+                QFile::remove(info.absoluteFilePath());
+            }
+        }
+        if (!copied) {
+            QFile::remove(infoPath);
+            if (error) *error = QStringLiteral("无法移动到回收站（可能跨文件系统或权限不足）");
+            return false;
+        }
+    }
+    return true;
+}
+
+class ResultModel : public QStandardItemModel {
+public:
+    explicit ResultModel(QObject *parent = nullptr)
+        : QStandardItemModel(parent) {}
+
+    QStringList mimeTypes() const override
+    {
+        return {QStringLiteral("text/uri-list"), QStringLiteral("text/plain")};
+    }
+
+    QMimeData *mimeData(const QModelIndexList &indexes) const override
+    {
+        if (indexes.isEmpty()) {
+            return nullptr;
+        }
+        const int row = indexes.first().row();
+        QStandardItem *item = this->item(row, 0);
+        if (!item) {
+            return nullptr;
+        }
+        const QString path = item->data(Qt::UserRole).toString();
+        if (path.isEmpty()) {
+            return nullptr;
+        }
+        QList<QUrl> urls;
+        urls.append(QUrl::fromLocalFile(path));
+        QMimeData *mime = new QMimeData();
+        mime->setUrls(urls);
+        mime->setText(path);
+        return mime;
+    }
+};
+
 /// 路径列从右侧截断会丢掉最有区分度的目录尾部，这里改为中间省略，
 /// 同时保留完整路径作为 tooltip。
 class PathElideDelegate : public QStyledItemDelegate {
@@ -290,12 +461,53 @@ void MainWindow::buildUi()
     top->addWidget(m_menuButton);
     outer->addLayout(top);
 
-    m_model = new QStandardItemModel(0, 5, this);
+    auto *mainSplitter = new QSplitter(Qt::Horizontal, central);
+
+    auto *sidebar = new QWidget(mainSplitter);
+    auto *sideLayout = new QVBoxLayout(sidebar);
+    sideLayout->setContentsMargins(0, 0, 0, 0);
+    sideLayout->setSpacing(8);
+
+    auto *filterBox = new QGroupBox(QStringLiteral("筛选"), sidebar);
+    auto *filterForm = new QFormLayout(filterBox);
+    m_typeFilter = new QComboBox(filterBox);
+    m_typeFilter->addItems({QStringLiteral("不限"), QStringLiteral("文件"), QStringLiteral("目录")});
+    m_extFilter = new QLineEdit(filterBox);
+    m_extFilter->setPlaceholderText(QStringLiteral("pdf,docx"));
+    m_extFilter->setClearButtonEnabled(true);
+    m_sizeFilter = new QComboBox(filterBox);
+    m_sizeFilter->addItems({QStringLiteral("不限"), QStringLiteral("大于 1 MB"),
+                            QStringLiteral("大于 10 MB"), QStringLiteral("大于 100 MB"),
+                            QStringLiteral("小于 1 MB")});
+    m_timeFilter = new QComboBox(filterBox);
+    m_timeFilter->addItems({QStringLiteral("不限"), QStringLiteral("最近 7 天"),
+                            QStringLiteral("最近 30 天"), QStringLiteral("今年")});
+    filterForm->addRow(QStringLiteral("类型"), m_typeFilter);
+    filterForm->addRow(QStringLiteral("扩展名"), m_extFilter);
+    filterForm->addRow(QStringLiteral("大小"), m_sizeFilter);
+    filterForm->addRow(QStringLiteral("修改时间"), m_timeFilter);
+    auto *clearFilterButton = new QPushButton(QStringLiteral("清除筛选"), filterBox);
+    filterForm->addRow(clearFilterButton);
+    sideLayout->addWidget(filterBox);
+
+    auto *historyBox = new QGroupBox(QStringLiteral("最近搜索"), sidebar);
+    auto *historyLayout = new QVBoxLayout(historyBox);
+    m_historyList = new QListWidget(historyBox);
+    m_historyList->setToolTip(QStringLiteral("单击重新执行；最多保留 50 条"));
+    historyLayout->addWidget(m_historyList, 1);
+    auto *clearHistoryButton = new QPushButton(QStringLiteral("清空历史"), historyBox);
+    historyLayout->addWidget(clearHistoryButton);
+    sideLayout->addWidget(historyBox, 1);
+    sidebar->setMinimumWidth(180);
+    sidebar->setMaximumWidth(260);
+
+    auto *contentSplitter = new QSplitter(Qt::Horizontal, mainSplitter);
+    m_model = new ResultModel(this);
     m_model->setHorizontalHeaderLabels(
         {QStringLiteral("名称"), QStringLiteral("路径"), QStringLiteral("大小"),
          QStringLiteral("修改时间"), QStringLiteral("来源")});
 
-    m_table = new QTableView(central);
+    m_table = new QTableView(contentSplitter);
     m_table->setModel(m_model);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -314,10 +526,26 @@ void MainWindow::buildUi()
     m_table->horizontalHeader()->setSectionsClickable(true);
     m_table->setItemDelegateForColumn(1, new PathElideDelegate(m_table));
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_table->setDragEnabled(true);
+    m_table->setDragDropMode(QAbstractItemView::DragOnly);
+    m_table->setDefaultDropAction(Qt::CopyAction);
     m_table->setStyleSheet(QStringLiteral(
         "QTableView { border: 1px solid #d0d0d0; }"
         "QTableView::item { padding: 2px 4px; }"));
-    outer->addWidget(m_table, 1);
+    contentSplitter->addWidget(m_table);
+
+    m_preview = new QTextBrowser(contentSplitter);
+    m_preview->setPlaceholderText(QStringLiteral("选择结果查看属性和内容摘要"));
+    m_preview->setMinimumWidth(220);
+    contentSplitter->addWidget(m_preview);
+    contentSplitter->setStretchFactor(0, 3);
+    contentSplitter->setStretchFactor(1, 1);
+
+    mainSplitter->addWidget(sidebar);
+    mainSplitter->addWidget(contentSplitter);
+    mainSplitter->setStretchFactor(0, 0);
+    mainSplitter->setStretchFactor(1, 1);
+    outer->addWidget(mainSplitter, 1);
 
     setCentralWidget(central);
     m_status = new QLabel(this);
@@ -329,7 +557,7 @@ void MainWindow::buildUi()
     connect(m_debounce, &QTimer::timeout, this, &MainWindow::requestQuery);
     connect(m_search, &QLineEdit::textChanged, this, [this]() {
         m_requestedLimit = kInitialResults;
-        if (m_search->text().trimmed().isEmpty()) {
+        if (effectiveQuery().isEmpty()) {
             m_debounce->stop();
             requestQuery();
         } else {
@@ -344,6 +572,19 @@ void MainWindow::buildUi()
     connect(m_table->horizontalHeader(), &QHeaderView::sectionClicked, this, &MainWindow::onHeaderClicked);
     connect(m_table, &QTableView::doubleClicked, this, &MainWindow::onDoubleClicked);
     connect(m_table, &QTableView::customContextMenuRequested, this, &MainWindow::onContextMenu);
+    connect(m_table->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
+            [this](const QModelIndex &, const QModelIndex &) { updatePreview(); });
+    connect(m_typeFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) { onFiltersChanged(); });
+    connect(m_sizeFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) { onFiltersChanged(); });
+    connect(m_timeFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) { onFiltersChanged(); });
+    connect(m_extFilter, &QLineEdit::textChanged, this, [this](const QString &) { onFiltersChanged(); });
+    connect(clearFilterButton, &QPushButton::clicked, this, &MainWindow::clearFilters);
+    connect(m_historyList, &QListWidget::itemClicked, this, &MainWindow::onHistoryClicked);
+    connect(clearHistoryButton, &QPushButton::clicked, this, &MainWindow::clearHistory);
+    refreshHistoryList();
 }
 
 void MainWindow::buildMenus()
@@ -558,6 +799,7 @@ void MainWindow::setupTray()
 void MainWindow::setQueryAndRun(const QString &pattern)
 {
     const QSignalBlocker blocker(m_search);
+    resetFilterControls();
     m_search->setText(pattern);
     m_debounce->stop();
     m_requestedLimit = kInitialResults;
@@ -567,6 +809,7 @@ void MainWindow::setQueryAndRun(const QString &pattern)
 void MainWindow::setQueryAsync(const QString &pattern)
 {
     const QSignalBlocker blocker(m_search);
+    resetFilterControls();
     m_search->setText(pattern);
     m_debounce->stop();
     m_requestedLimit = kInitialResults;
@@ -580,10 +823,13 @@ QString MainWindow::firstResultPath() const
 
 void MainWindow::runQuery()
 {
-    const QString pattern = m_search->text().trimmed();
+    const QString pattern = effectiveQuery();
     if (pattern.isEmpty()) {
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
+        if (m_preview) {
+            m_preview->clear();
+        }
         m_status->setText(QStringLiteral("输入文件名即时搜索，先显示 %1 条，可加载更多").arg(kInitialResults));
         updateMoreButton();
         return;
@@ -596,6 +842,9 @@ void MainWindow::runQuery()
     if (!m_client->search(pattern, m_requestedLimit, 0, &results, &error)) {
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
+        if (m_preview) {
+            m_preview->clear();
+        }
         m_status->setText(QStringLiteral("查询失败：%1").arg(error));
         updateMoreButton();
         return;
@@ -624,7 +873,11 @@ void MainWindow::runQuery()
 void MainWindow::requestQuery()
 {
     ++m_latestSequence;
-    m_pendingQuery = m_search->text().trimmed();
+    const QString rawText = m_search->text().trimmed();
+    if (!rawText.isEmpty()) {
+        addHistoryEntry(rawText);
+    }
+    m_pendingQuery = effectiveQuery();
     m_pending = true;
     dispatchPending();
 }
@@ -642,6 +895,9 @@ void MainWindow::dispatchPending()
         m_pending = false;
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
+        if (m_preview) {
+            m_preview->clear();
+        }
         m_status->setText(QStringLiteral("输入文件名即时搜索，先显示 %1 条，可加载更多").arg(kInitialResults));
         updateMoreButton();
         return;
@@ -657,6 +913,9 @@ void MainWindow::dispatchPending()
         m_pending = false;
         m_results.clear();
         m_model->removeRows(0, m_model->rowCount());
+        if (m_preview) {
+            m_preview->clear();
+        }
         m_status->setText(QStringLiteral("查询失败：无法连接守护进程，请先启动 ksearchd"));
         updateMoreButton();
         return;
@@ -678,6 +937,9 @@ void MainWindow::onQueryFinished(quint64 sequence, QVector<SearchResult> results
         if (!error.isEmpty()) {
             m_results.clear();
             m_model->removeRows(0, m_model->rowCount());
+            if (m_preview) {
+                m_preview->clear();
+            }
             m_status->setText(QStringLiteral("查询失败：%1").arg(error));
         } else {
             m_results = results;
@@ -779,16 +1041,17 @@ void MainWindow::populate()
         const QString name = result.isDir ? info.fileName() + QLatin1Char('/') : info.fileName();
         auto *nameItem = new QStandardItem(name);
         nameItem->setToolTip(result.path);
+        nameItem->setData(result.path, Qt::UserRole);
         auto *pathItem = new QStandardItem(result.path);
         pathItem->setToolTip(result.path);
         auto *sizeItem = new QStandardItem(result.isDir ? QStringLiteral("目录") : humanSize(result.size));
         sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         auto *timeItem = new QStandardItem(result.isDir ? QStringLiteral("-") : formatTime(result.mtimeNs));
-        auto *sourceItem = new QStandardItem(result.fromList
-                                                 ? QStringLiteral("导入")
-                                                 : (result.fromDelta ? QStringLiteral("增量")
-                                                                     : QStringLiteral("基础")));
+        auto *sourceItem = new QStandardItem(sourceLabel(result));
         m_model->appendRow({nameItem, pathItem, sizeItem, timeItem, sourceItem});
+    }
+    if (m_preview) {
+        m_preview->clear();
     }
 }
 
@@ -894,6 +1157,10 @@ void MainWindow::onContextMenu(const QPoint &position)
     menu.addSeparator();
     menu.addAction(QStringLiteral("复制路径"), this, &MainWindow::copySelectedPath);
     menu.addAction(QStringLiteral("复制文件名"), this, &MainWindow::copySelectedName);
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("属性"), this, &MainWindow::showProperties);
+    menu.addAction(QStringLiteral("移到回收站"), this, &MainWindow::moveSelectedToTrash);
+    menu.addAction(QStringLiteral("永久删除"), this, &MainWindow::deleteSelectedPermanently);
     menu.exec(m_table->viewport()->mapToGlobal(position));
 }
 
@@ -929,6 +1196,290 @@ void MainWindow::copySelectedName()
         QApplication::clipboard()->setText(QFileInfo(m_results.at(row).path).fileName());
         statusBar()->showMessage(QStringLiteral("已复制文件名"), 2000);
     }
+}
+
+QStringList MainWindow::filterTokens() const
+{
+    QStringList tokens;
+    if (m_typeFilter) {
+        switch (m_typeFilter->currentIndex()) {
+        case 1:
+            tokens << QStringLiteral("type:file");
+            break;
+        case 2:
+            tokens << QStringLiteral("type:dir");
+            break;
+        default:
+            break;
+        }
+    }
+    if (m_extFilter) {
+        QStringList extensions;
+        const QStringList parts = m_extFilter->text().split(QRegExp(QStringLiteral("[,;\\s]+")), QString::SkipEmptyParts);
+        for (QString part : parts) {
+            part = part.trimmed();
+            while (part.startsWith(QLatin1Char('.'))) {
+                part.remove(0, 1);
+            }
+            if (!part.isEmpty()) {
+                extensions << part.toLower();
+            }
+        }
+        if (!extensions.isEmpty()) {
+            tokens << QStringLiteral("ext:") + extensions.join(QLatin1Char(','));
+        }
+    }
+    if (m_sizeFilter) {
+        switch (m_sizeFilter->currentIndex()) {
+        case 1:
+            tokens << QStringLiteral("size:>1m");
+            break;
+        case 2:
+            tokens << QStringLiteral("size:>10m");
+            break;
+        case 3:
+            tokens << QStringLiteral("size:>100m");
+            break;
+        case 4:
+            tokens << QStringLiteral("size:<1m");
+            break;
+        default:
+            break;
+        }
+    }
+    if (m_timeFilter) {
+        QDate date;
+        switch (m_timeFilter->currentIndex()) {
+        case 1:
+            date = QDate::currentDate().addDays(-6);
+            break;
+        case 2:
+            date = QDate::currentDate().addDays(-29);
+            break;
+        case 3:
+            date = QDate(QDate::currentDate().year(), 1, 1);
+            break;
+        default:
+            break;
+        }
+        if (date.isValid()) {
+            tokens << QStringLiteral("dm:>=") + date.toString(QStringLiteral("yyyy-MM-dd"));
+        }
+    }
+    return tokens;
+}
+
+QString MainWindow::effectiveQuery() const
+{
+    QString query = m_search ? m_search->text().trimmed() : QString();
+    const QStringList tokens = filterTokens();
+    for (const QString &token : tokens) {
+        if (!query.isEmpty()) {
+            query += QLatin1Char(' ');
+        }
+        query += token;
+    }
+    return query;
+}
+
+void MainWindow::onFiltersChanged()
+{
+    m_requestedLimit = kInitialResults;
+    if (effectiveQuery().isEmpty()) {
+        m_debounce->stop();
+        requestQuery();
+    } else {
+        m_debounce->start();
+    }
+}
+
+void MainWindow::clearFilters()
+{
+    resetFilterControls();
+    m_requestedLimit = kInitialResults;
+    m_debounce->stop();
+    requestQuery();
+}
+
+void MainWindow::resetFilterControls()
+{
+    if (!m_typeFilter) {
+        return;
+    }
+    const QSignalBlocker b1(m_typeFilter);
+    const QSignalBlocker b2(m_sizeFilter);
+    const QSignalBlocker b3(m_timeFilter);
+    const QSignalBlocker b4(m_extFilter);
+    m_typeFilter->setCurrentIndex(0);
+    m_sizeFilter->setCurrentIndex(0);
+    m_timeFilter->setCurrentIndex(0);
+    m_extFilter->clear();
+}
+
+void MainWindow::refreshHistoryList()
+{
+    if (!m_historyList) {
+        return;
+    }
+    m_historyList->clear();
+    const QStringList items = loadHistory();
+    for (const QString &item : items) {
+        m_historyList->addItem(item);
+    }
+}
+
+void MainWindow::addHistoryEntry(const QString &query)
+{
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList items = loadHistory();
+    if (!items.isEmpty() && items.first() == trimmed) {
+        return;
+    }
+    items.removeAll(trimmed);
+    items.prepend(trimmed);
+    while (items.size() > 50) {
+        items.removeLast();
+    }
+    if (saveHistory(items)) {
+        refreshHistoryList();
+    }
+}
+
+void MainWindow::onHistoryClicked(QListWidgetItem *item)
+{
+    if (item) {
+        setQueryAndRun(item->text());
+    }
+}
+
+void MainWindow::clearHistory()
+{
+    if (saveHistory(QStringList())) {
+        refreshHistoryList();
+        statusBar()->showMessage(QStringLiteral("已清空搜索历史"), 2000);
+    }
+}
+
+void MainWindow::updatePreview()
+{
+    if (!m_preview) {
+        return;
+    }
+    const int row = selectedRow();
+    if (row < 0) {
+        m_preview->clear();
+        return;
+    }
+    const SearchResult &result = m_results.at(row);
+    const QFileInfo info(result.path);
+    QString text;
+    text += QStringLiteral("名称：%1\n").arg(info.fileName());
+    text += QStringLiteral("路径：%1\n").arg(result.path);
+    text += QStringLiteral("类型：%1\n").arg(result.isDir ? QStringLiteral("目录") : QStringLiteral("文件"));
+    text += QStringLiteral("大小：%1\n").arg(result.isDir ? QStringLiteral("-") : humanSize(result.size));
+    text += QStringLiteral("修改时间：%1\n").arg(result.isDir ? QStringLiteral("-") : formatTime(result.mtimeNs));
+    text += QStringLiteral("来源：%1\n").arg(sourceLabel(result));
+    if (!result.isDir) {
+        QString content;
+        QString error;
+        if (m_client->preview(result.path, &content, &error)) {
+            if (!content.isEmpty()) {
+                text += QStringLiteral("\n内容摘要（归一化文本，最多显示 1600 字符）：\n");
+                text += content.left(1600);
+            } else {
+                text += QStringLiteral("\n内容摘要：（空）");
+            }
+        } else {
+            text += QStringLiteral("\n内容摘要：未建立内容索引（仅文件名结果或该类型不支持）");
+        }
+    }
+    m_preview->setPlainText(text);
+}
+
+void MainWindow::showProperties()
+{
+    const int row = selectedRow();
+    if (row < 0) {
+        return;
+    }
+    const SearchResult &result = m_results.at(row);
+    const QFileInfo info(result.path);
+    QString text;
+    text += QStringLiteral("名称：%1\n").arg(info.fileName());
+    text += QStringLiteral("路径：%1\n").arg(result.path);
+    text += QStringLiteral("类型：%1\n").arg(result.isDir || info.isDir() ? QStringLiteral("目录") : QStringLiteral("文件"));
+    text += QStringLiteral("索引大小：%1 字节\n").arg(result.isDir ? 0 : result.size);
+    if (!result.isDir) {
+        text += QStringLiteral("实际大小：%1 字节\n").arg(info.exists() ? info.size() : 0);
+    }
+    if (result.mtimeNs > 0) {
+        text += QStringLiteral("修改时间：%1\n").arg(formatTime(result.mtimeNs));
+    }
+    text += QStringLiteral("来源：%1\n").arg(sourceLabel(result));
+    text += QStringLiteral("存在：%1\n").arg(info.exists() ? QStringLiteral("是") : QStringLiteral("否"));
+    text += QStringLiteral("可读：%1  可写：%2\n")
+                .arg(info.isReadable() ? QStringLiteral("是") : QStringLiteral("否"))
+                .arg(info.isWritable() ? QStringLiteral("是") : QStringLiteral("否"));
+    QMessageBox::information(this, QStringLiteral("属性"), text);
+}
+
+void MainWindow::refreshAfterMutation()
+{
+    m_debounce->stop();
+    requestQuery();
+}
+
+void MainWindow::moveSelectedToTrash()
+{
+    const int row = selectedRow();
+    if (row < 0) {
+        return;
+    }
+    const QString path = m_results.at(row).path;
+    QString error;
+    if (!movePathToTrash(path, &error)) {
+        QMessageBox::warning(this, QStringLiteral("移到回收站"),
+                             QStringLiteral("无法移到回收站：%1\n%2").arg(path, error));
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已移到回收站：%1").arg(QFileInfo(path).fileName()), 3000);
+    refreshAfterMutation();
+}
+
+void MainWindow::deleteSelectedPermanently()
+{
+    const int row = selectedRow();
+    if (row < 0) {
+        return;
+    }
+    const QString path = m_results.at(row).path;
+    const QFileInfo info(path);
+    const QMessageBox::StandardButton answer = QMessageBox::warning(
+        this,
+        QStringLiteral("永久删除"),
+        QStringLiteral("确定永久删除以下%1吗？此操作不可恢复：\n%2")
+            .arg(info.isDir() ? QStringLiteral("目录（包含其中所有内容）") : QStringLiteral("文件"), path),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+    bool ok = false;
+    if (info.isDir()) {
+        ok = QDir(path).removeRecursively();
+    } else {
+        ok = QFile::remove(path);
+    }
+    if (!ok) {
+        QMessageBox::warning(this, QStringLiteral("永久删除"),
+                             QStringLiteral("删除失败（权限不足或文件已不存在）：\n%1").arg(path));
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已永久删除：%1").arg(info.fileName()), 3000);
+    refreshAfterMutation();
 }
 
 void MainWindow::openPath(const QString &path)

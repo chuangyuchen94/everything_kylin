@@ -69,7 +69,7 @@ pub struct ContentDoc {
     pub cost: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContentMatch {
     pub path: Vec<u8>,
     pub size: u64,
@@ -77,6 +77,7 @@ pub struct ContentMatch {
     pub ext: String,
     pub snippet: String,
     pub truncated: bool,
+    pub score: f64,
 }
 
 pub fn normalize_text(input: &str) -> String {
@@ -227,6 +228,13 @@ fn system_time_to_ns(time: SystemTime) -> i64 {
         }
         Err(_) => 0,
     }
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack.match_indices(needle).count()
 }
 
 fn make_snippet(doc: &ContentDoc, query_norm: &str, tokens: &[String]) -> String {
@@ -454,22 +462,27 @@ impl ContentIndex {
         cost
     }
 
-    fn matching_doc_ids(&self, query: &str) -> Vec<u64> {
+    fn matching_docs(&self, query: &str) -> Vec<(u64, f64)> {
         let query_norm = normalize_text(query);
         if query_norm.is_empty() {
             return Vec::new();
         }
         let (token_positions, has_single_cjk) = tokenize_internal(&query_norm);
         if has_single_cjk || token_positions.is_empty() {
-            let mut ids = Vec::new();
+            let mut matches = Vec::new();
             for (id, slot) in self.docs.iter().enumerate() {
                 if let Some(doc) = slot {
-                    if matches!(doc.status, DocStatus::Indexed) && doc.text.contains(&query_norm) {
-                        ids.push(id as u64);
+                    if matches!(doc.status, DocStatus::Indexed) {
+                        let occurrences = count_occurrences(&doc.text, &query_norm);
+                        if occurrences > 0 {
+                            let length_factor = 1.0 + (doc.text.len() as f64) / 50_000.0;
+                            let score = occurrences as f64 * 6.0 / length_factor;
+                            matches.push((id as u64, score));
+                        }
                     }
                 }
             }
-            return ids;
+            return matches;
         }
         let tokens: Vec<String> = token_positions.into_iter().map(|(token, _)| token).collect();
         let term_maps: Vec<&HashMap<u64, Vec<u32>>> = match tokens
@@ -490,7 +503,7 @@ impl ContentIndex {
             None => return Vec::new(),
         };
         let anchor_map = term_maps[anchor_index];
-        let mut ids = Vec::new();
+        let mut matches = Vec::new();
         for (&doc_id, anchor_positions) in anchor_map {
             let mut per_term: Vec<&Vec<u32>> = Vec::with_capacity(tokens.len());
             let mut missing = false;
@@ -506,28 +519,46 @@ impl ContentIndex {
             if missing {
                 continue;
             }
-            'anchor: for &anchor_position in anchor_positions {
+            let mut matched = false;
+            let mut phrase_count = 0usize;
+            for &anchor_position in anchor_positions {
                 let start_i = anchor_position as i64 - anchor_index as i64;
                 if start_i < 0 {
                     continue;
                 }
                 let start = start_i as u32;
+                let mut ok = true;
                 for (index, positions) in per_term.iter().enumerate() {
                     let target = start + index as u32;
                     if positions.binary_search(&target).is_err() {
-                        continue 'anchor;
+                        ok = false;
+                        break;
                     }
                 }
-                ids.push(doc_id);
-                break;
+                if ok {
+                    matched = true;
+                    phrase_count += 1;
+                }
+            }
+            if matched {
+                let term_freq: usize = per_term.iter().map(|positions| positions.len()).sum();
+                let text_len = self
+                    .docs
+                    .get(doc_id as usize)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|doc| doc.text.len())
+                    .unwrap_or(0);
+                let length_factor = 1.0 + text_len as f64 / 50_000.0;
+                let score = (phrase_count as f64 * 5.0 + term_freq as f64) / length_factor;
+                matches.push((doc_id, score));
             }
         }
-        ids
+        matches
     }
 
     pub fn search_paths(&self, query: &str) -> HashSet<Vec<u8>> {
         let mut result = HashSet::new();
-        for id in self.matching_doc_ids(query) {
+        for (id, _) in self.matching_docs(query) {
             if let Some(Some(doc)) = self.docs.get(id as usize) {
                 if matches!(doc.status, DocStatus::Indexed) {
                     result.insert(doc.path.clone());
@@ -545,7 +576,7 @@ impl ContentIndex {
         let (tokens, _) = tokenize_internal(&query_norm);
         let tokens: Vec<String> = tokens.into_iter().map(|(token, _)| token).collect();
         let mut matches: Vec<ContentMatch> = Vec::new();
-        for id in self.matching_doc_ids(query) {
+        for (id, score) in self.matching_docs(query) {
             if let Some(Some(doc)) = self.docs.get(id as usize) {
                 if !matches!(doc.status, DocStatus::Indexed) {
                     continue;
@@ -557,12 +588,33 @@ impl ContentIndex {
                     ext: doc.ext.clone(),
                     snippet: make_snippet(doc, &query_norm, &tokens),
                     truncated: doc.truncated,
+                    score,
                 });
             }
         }
-        matches.sort_by(|left, right| left.path.cmp(&right.path));
+        matches.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.path.cmp(&right.path))
+        });
         matches.truncate(limit);
         matches
+    }
+
+    pub fn text_for_path(&self, path: &[u8], max_chars: usize) -> Option<String> {
+        let id = *self.by_path.get(path)?;
+        let doc = self.docs.get(id as usize)?.as_ref()?;
+        if !matches!(doc.status, DocStatus::Indexed) || doc.text.is_empty() {
+            return None;
+        }
+        let total = doc.text.chars().count();
+        let mut text: String = doc.text.chars().take(max_chars).collect();
+        if total > max_chars {
+            text.push('…');
+        }
+        Some(text)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -971,6 +1023,7 @@ pub struct ContentService {
     index: RwLock<ContentIndex>,
     scanning: AtomicBool,
     scan_requested: AtomicBool,
+    event_scan_requested: AtomicBool,
     paused: AtomicBool,
     generation: AtomicU64,
     scan_count: AtomicU64,
@@ -1010,6 +1063,7 @@ impl ContentService {
             index: RwLock::new(index),
             scanning: AtomicBool::new(false),
             scan_requested: AtomicBool::new(false),
+            event_scan_requested: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             scan_count: AtomicU64::new(0),
@@ -1039,8 +1093,46 @@ impl ContentService {
         self.index_read().search_paths(query)
     }
 
+    pub fn preview(&self, path: &[u8], max_chars: usize) -> Option<String> {
+        self.index_read().text_for_path(path, max_chars)
+    }
+
     pub fn request_scan(&self) {
         self.scan_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn notify_change(&self) {
+        self.event_scan_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// 判断路径是否位于任一内容目录内（用于把 inotify/对账事件转成内容重扫触发）。
+    pub fn affects_path(&self, path: &[u8]) -> bool {
+        for dir in &self.config.dirs {
+            let dir_bytes = path_to_bytes(dir);
+            if path == dir_bytes.as_slice() {
+                return true;
+            }
+            if path.starts_with(&dir_bytes)
+                && (dir_bytes == b"/" || path.get(dir_bytes.len()) == Some(&b'/'))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 清空内容索引并立即触发重扫（供 CONTENT_RESET 使用）。
+    pub fn reset_index(&self) -> Result<(), String> {
+        {
+            let mut index = self.index_write();
+            *index = ContentIndex::new();
+        }
+        {
+            let index = self.index_read();
+            index.save(&ContentService::index_path(&self.data_dir))?;
+        }
+        self.request_scan();
+        Ok(())
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -1304,10 +1396,16 @@ fn manager_loop(service: Arc<ContentService>) {
             continue;
         }
         let requested = service.scan_requested.swap(false, Ordering::SeqCst);
+        let event_pending = service.event_scan_requested.load(Ordering::SeqCst);
+        let event_ready =
+            event_pending && last_scan.elapsed() >= Duration::from_millis(400);
         let periodic = service.config.scan_interval_secs > 0
             && last_scan.elapsed() >= Duration::from_secs(service.config.scan_interval_secs);
-        if first || requested || periodic {
+        if first || requested || periodic || event_ready {
             first = false;
+            if event_pending {
+                service.event_scan_requested.store(false, Ordering::SeqCst);
+            }
             service.scanning.store(true, Ordering::SeqCst);
             let started = Instant::now();
             let result = scan_once(&service, &mut worker);
@@ -1491,6 +1589,20 @@ mod tests {
         assert!(index.remove(b"/a.txt"));
         assert!(index.search("预算", 10).is_empty());
         assert_eq!(index.search("年度", 10).len(), 1);
+    }
+
+    #[test]
+    fn search_ranks_more_occurrences_first() {
+        let mut index = ContentIndex::new();
+        insert(&mut index, "/one.txt", "年度预算说明");
+        insert(&mut index, "/many.txt", "预算 预算 预算 年度预算报告 预算");
+        let hits = index.search("预算", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, b"/many.txt");
+        assert!(hits[0].score > hits[1].score);
+        let hits = index.search("年度预算报告", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, b"/many.txt");
     }
 
     #[test]

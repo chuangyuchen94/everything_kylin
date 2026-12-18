@@ -1,14 +1,26 @@
-# 麒麟文件搜索：阶段 4 完整包（内容搜索/自动化接口/桌面增强）
+# 麒麟文件搜索：阶段 5 完整包（发布加固/桌面体验/内容增强）
 
 本包包含三个可执行文件：
 
 | 文件 | 作用 |
 |---|---|
 | `ksearchd` | 守护进程：快照、增量覆盖层、inotify、目录对账、查询引擎、内容解析 worker、HTTP JSON 接口 |
-| `ksearchctl` | 命令行客户端：搜索/JSON、内容检索、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
-| `ksearchgui` | Qt5 图形界面（含内容覆盖范围菜单、保存的搜索、导入列表来源显示） |
+| `ksearchctl` | 命令行客户端：搜索/JSON、内容检索、doctor 诊断、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
+| `ksearchgui` | Qt5 图形界面（筛选侧栏、历史、预览、文件操作、内容覆盖范围、保存的搜索） |
 
 详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`。
+
+## 阶段 5 新增
+
+- **压测与故障演练**：新增 `scripts/phase5/stress_test.py` 压测/浸泡脚本（语料生成、构建/复用/查询/对账/内容事件耗时、RSS 采样、增量校验），以及 `tests/phase5_fault_drill_linux.sh`（doctor 隐私检查、content-reset、损坏内容索引/快照恢复、kill -9 后快照复用和启动对账）。
+- **诊断与运维**：`ksearchctl doctor [--json]` 输出索引/内容/快照统计和警告，不输出根目录路径与文件名；`ksearchctl content-reset` 清空内容索引后重扫；正常退出时清理 socket。
+- **内容搜索增强**：内容命中按短语出现次数/词频/长度归一化相关性评分排序（JSON 输出 `score`）；内容目录内的文件变化通过 inotify/对账事件触发约 1 秒内的增量内容重扫，不再只能等 60 秒周期或手动触发。
+- **桌面体验补齐**：
+  - 左侧“筛选”侧栏：类型（文件/目录）、扩展名、大小预设、修改时间预设，自动拼接到查询条件；可一键清除；
+  - 左侧“最近搜索”历史：持久化到 `~/.config/kylin-search/history.tsv`（最多 50 条，单击重跑，可清空）；
+  - 右侧预览面板：显示选中结果的属性及内容索引中的归一化文本摘要（通过新增 `PREVIEW` 协议读取，最多 1600 字符）；
+  - 文件操作：右键新增“属性”“移到回收站”（按 XDG Trash 规范写 `files/` + `info/*.trashinfo`，支持跨文件系统复制回退）“永久删除”（二次确认）；
+  - 结果行支持拖出文件（`text/uri-list`），可拖到文件管理器或桌面。
 
 ## 阶段 4 新增
 
@@ -83,13 +95,14 @@
 先把三个二进制放在同一个目录，再运行：
 
 ```bash
-# 守护进程六套回归测试（临时目录，不访问真实数据）
+# 守护进程七套回归测试（临时目录，不访问真实数据）
 bash tests/smoke_linux.sh
 bash tests/snapshot_reconcile_linux.sh
 bash tests/query_search_linux.sh
 bash tests/multiroot_config_linux.sh
 bash tests/phase3_api_linux.sh   # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
-bash tests/phase4_content_linux.sh  # 内容解析、短语检索、content:、worker 隔离、配额
+bash tests/phase4_content_linux.sh  # 内容解析、短语检索、content:、worker 隔离、配额、事件增量
+bash tests/phase5_fault_drill_linux.sh  # doctor、content-reset、损坏索引/快照、kill -9 恢复
 
 # 界面测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
@@ -111,12 +124,14 @@ bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉
 ## 包内结构
 
 ```
-kylin-search-p4/
+kylin-search-p5/
 ├── ksearchd / ksearchctl / ksearchgui
 ├── README.md
 ├── docs/{ksearchd.md, ksearchgui.md}
-├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── scripts/phase5/{stress_test.py, README.md}   # 压测/浸泡脚本
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
-    └── phase2/gui/        # Qt5 界面源码、CMake、Dockerfile、测试
+    ├── phase2/gui/        # Qt5 界面源码、CMake、Dockerfile、测试
+    └── scripts/phase5/    # 压测/浸泡脚本源码
 ```

@@ -111,7 +111,7 @@ types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf
 - `dir` 可重复；启动时必须存在，会 canonicalize；内容目录建议位于普通 `[root]` 内，这样 `content:` 筛选可以和文件名搜索自然合并（不在 root 内时启动会警告，仍可用 `content` 命令单独查询内容索引）；
 - `types` 不写时默认支持上表全部类型；写未知/首期不支持类型会在启动时报错；
 - `max_file_size` 是单文件大小上限（默认 10 MiB）；`max_index_bytes` 是内容索引配额（默认 256 MiB，0 表示不限制，超配额的文件记为跳过）；`scan_interval_secs` 为 0 时只在启动和手动 `content-reindex`/`refresh` 时扫描；
-- 内容索引持久化在 `<data_dir>/content/index.bin`（原子写入），重启自动加载；文件大小或 mtime 不变不会重复解析。
+- 内容索引持久化在 `<data_dir>/content/index.bin`（原子写入），重启自动加载；文件大小或 mtime 不变不会重复解析；索引损坏时记录日志并自动重建；`content-reset` 可清空内容索引后重扫。
 
 ### 支持矩阵
 
@@ -136,9 +136,12 @@ ksearchctl search 'content:预算 ext:pdf'
 ksearchctl search 'content:"annual report" type:file'
 ksearchctl content-status [--json]
 ksearchctl content-reindex
+ksearchctl content-reset
 ```
 
 - 中文连续片段切成二元组（如“年度预算报告” → 年度/度预/预算/算报/报告），拉丁/数字连续片段切成小写词；查询按词/二元组顺序与位置连续性验证短语；单字中文查询对已保存的归一化文本做回退扫描；
+- **相关性排序**：内容检索结果按短语出现次数、词频和文档长度归一化评分排序（JSON 结果含 `score`，同分按路径）；`ksearchctl content` / `/v1/content` 默认按相关性返回；
+- **事件驱动增量**：文件名 watcher 收到内容目录内的新增/修改/删除事件后会通知内容管理器，在约 1 秒内做一次增量重扫（合并短时间内的多次事件）；周期扫描和 `refresh` / `content-reindex` 仍保留；
 - 归一化使用 NFKC + Unicode 小写；保存的归一化文本用于生成摘要 snippet（JSON 结果含 `snippet` 和 `truncated`）；
 - `content:` 过滤器可和文件名/扩展名/大小/布尔表达式组合；`ksearchctl content`/`/v1/content` 直接返回内容命中路径、扩展名、大小、修改时间和摘要；
 - 内容搜索 HTTP：`GET /v1/content?q=<关键词>&limit=50`、`GET /v1/content/status`；`/v1/status` 和 CLI status 里有 `content_enabled`、`content_scanning`、`content_indexed`、`content_errors`、`content_skipped`、`content_used_bytes`、`content_quota_bytes`、`content_types`、`content_unsupported_types`、`content_dir[i].path`、`content_error[i].path/reason`、`content_skip[i].path/reason` 等字段；JSON 聚合为 `content_dirs`、`content_error_details`、`content_skip_details`。
@@ -241,6 +244,15 @@ ksearchctl unimport-efu 项目清单
 - 阶段 3 提供的替代自动化接口已经覆盖搜索、状态、列表、导出等需求：Unix socket 行协议（稳定、本地 0600）、`ksearchctl --json` CLI 契约、仅回环/可选令牌的 `/v1` HTTP JSON、EFU 导入导出；
 - 如果后续拿到 Everything 1.4/1.5 的 ETP 服务端抓包和明确的目标客户端清单，可以按抓包结果实现一个默认关闭的 ETP 子集（先做握手/版本与单关键字查询），届时再单独写明兼容的客户端、版本和限制。
 
+## 发布加固与故障演练（阶段 5）
+
+- **诊断命令**：`ksearchctl doctor` 输出守护进程可达性、版本、索引规模、快照 generation、重建失败、查询计数、内容索引统计和警告；`--json` 输出稳定结构。诊断结果只包含计数/状态，**不输出根目录路径、内容目录路径和文件名**；详细错误定位仍用 `content-status`（需要管理员自行查看原因）。
+- **内容索引重置**：`ksearchctl content-reset` 清空内存/磁盘内容索引并立即安排重扫；不影响文件名索引。
+- **预览协议**：Unix socket 新增 `PREVIEW <hex-path>`，返回已索引文档的归一化文本前部（最多 1600 字符）供界面预览面板显示；内容索引未启用或文件未索引时返回错误。
+- **故障演练**：`tests/phase5_fault_drill_linux.sh` 覆盖 doctor 隐私检查、`content-reset`、损坏内容索引恢复、损坏基础快照回退重建、`kill -9` 后快照复用与启动对账/内容补齐。
+- **压测/浸泡**：`scripts/phase5/stress_test.py` 生成合成语料并输出构建/复用/查询/对账/内容扫描耗时、RSS 采样和浸泡结果；`scripts/phase5/README.md` 有用法。故障演练脚本也放在本目录 `tests/` 中。
+- 守护进程正常退出时删除自己的 socket 文件（避免旧 socket 文件残留导致重启等待竞态）。
+
 ## 已知边界
 
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；
@@ -255,13 +267,13 @@ ksearchctl unimport-efu 项目清单
 
 ## 协议和客户端
 
-Unix socket 行协议（`protocol=1`，`ksearchd` 0.5.0）：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.6.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
 - `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；
 - `STATUS`：key=value 行，阶段 3 新增 `paused`、`reconcile_count`、`protocol`、`daemon_version`、`http_*`、`list_count`、`list[i].*`；
 - `PAUSE`、`RESUME`、`REFRESH`、`REINDEX`、`VERSION`、`PING`、`SHUTDOWN`；
-- `CONTENT <limit> <hex-query>`（`OK <n>` + `CHIT <size> <mtime_ns> <ext> <truncated 0|1> <hex-path> <hex-snippet>` + `END`）、`CONTENT_STATUS`、`CONTENT_REINDEX`；
+- `CONTENT <limit> <hex-query>`（`OK <n>` + `CHIT <size> <mtime_ns> <ext> <truncated 0|1> <score> <hex-path> <hex-snippet>` + `END`）、`CONTENT_STATUS`、`CONTENT_REINDEX`、`CONTENT_RESET`、`PREVIEW <hex-path>`；
 - `LISTS`、`IMPORT <hex-name> <hex-path>`、`UNIMPORT <hex-name>`、`EXPORT`（`OK <n>` + `ENTRY <file|dir> <size> <mtime_ns> <created_ns> <attrs> <hex-path>` + `END`）。
 
 socket 权限 0600；路径和查询文本用十六进制编码。
@@ -285,7 +297,10 @@ bash tests/query_search_linux.sh          # 查询语法、目录结果、Unicod
 bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclude、快照匹配
 bash tests/phase3_api_linux.sh            # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
 bash tests/phase4_content_linux.sh        # 内容扫描/解析、短语检索、content:、worker 隔离、配额
+bash tests/phase5_fault_drill_linux.sh    # doctor、content-reset、损坏索引/快照、kill -9 恢复
 ```
+
+阶段 5 压测/浸泡脚本在仓库 `scripts/phase5/stress_test.py`，用法见 `scripts/phase5/README.md`。
 
 ## 麒麟上的用法
 

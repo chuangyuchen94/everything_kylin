@@ -1154,6 +1154,33 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     }
                     writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
+                "CONTENT_RESET" => {
+                    match &shared.content {
+                        Some(content) => {
+                            content.reset_index()?;
+                            writeln!(writer, "OK content_reset")
+                                .map_err(|error| error.to_string())?;
+                        }
+                        None => return Err("内容索引未启用".to_string()),
+                    }
+                }
+                "PREVIEW" => {
+                    if parts.len() != 2 {
+                        return Err("用法: PREVIEW <hex-path>".to_string());
+                    }
+                    let path = hex_decode(parts[1])?;
+                    let content = match &shared.content {
+                        Some(value) => value,
+                        None => return Err("内容索引未启用".to_string()),
+                    };
+                    match content.preview(&path, 1600) {
+                        Some(text) => {
+                            writeln!(writer, "OK {}", hex_encode(text.as_bytes()))
+                                .map_err(|error| error.to_string())?;
+                        }
+                        None => return Err("该文件没有可用的内容索引文本".to_string()),
+                    }
+                }
                 "CONTENT_REINDEX" => {
                     if shared.paused.load(Ordering::SeqCst) {
                         return Err("索引已暂停，先执行 RESUME".to_string());
@@ -1190,11 +1217,12 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     for hit in &hits {
                         writeln!(
                             writer,
-                            "CHIT {} {} {} {} {} {}",
+                            "CHIT {} {} {} {} {:.4} {} {}",
                             hit.size,
                             hit.mtime_ns,
                             hit.ext,
                             if hit.truncated { 1 } else { 0 },
+                            hit.score,
                             hex_encode(&hit.path),
                             hex_encode(hit.snippet.as_bytes())
                         )

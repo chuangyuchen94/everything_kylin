@@ -61,6 +61,24 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
 }
 
+fn notify_content_changes(shared: &Arc<Shared>, ops: &[Op]) {
+    if let Some(content) = &shared.content {
+        let mut hit = false;
+        for op in ops {
+            let path = match op {
+                Op::Upsert(path, _) | Op::UpsertDir(path) | Op::Delete(path) | Op::DeletePrefix(path) => path,
+            };
+            if content.affects_path(path) {
+                hit = true;
+                break;
+            }
+        }
+        if hit && !shared.paused.load(Ordering::Relaxed) {
+            content.notify_change();
+        }
+    }
+}
+
 pub struct Watcher {
     fd: RawFd,
     wd_to_path: HashMap<i32, Vec<u8>>,
@@ -375,6 +393,7 @@ impl Watcher {
             }
         }
 
+        notify_content_changes(shared, &ops);
         let should_reindex = {
             let mut engine = write_engine(shared);
             engine.apply_ops(ops);
@@ -518,6 +537,7 @@ impl Watcher {
                 offset = name_start + name_len;
             }
 
+            notify_content_changes(&shared, &ops);
             let should_reindex = {
                 let mut engine = write_engine(&shared);
                 engine.apply_ops(ops);

@@ -241,7 +241,7 @@ pub fn content_search_json(
         let path = String::from_utf8_lossy(&hit.path);
         let name = String::from_utf8_lossy(display_name_component(&hit.path));
         out.push_str(&format!(
-            "{{\"name\":{},\"path\":{},\"path_hex\":{},\"kind\":\"file\",\"size\":{},\"mtime_ns\":{},\"ext\":{},\"snippet\":{},\"truncated\":{}}}",
+            "{{\"name\":{},\"path\":{},\"path_hex\":{},\"kind\":\"file\",\"size\":{},\"mtime_ns\":{},\"ext\":{},\"snippet\":{},\"truncated\":{},\"score\":{:.4}}}",
             json_string(&name),
             json_string(&path),
             json_string(&crate::protocol::hex_encode(&hit.path)),
@@ -249,7 +249,8 @@ pub fn content_search_json(
             hit.mtime_ns,
             json_string(&hit.ext),
             json_string(&hit.snippet),
-            if hit.truncated { "true" } else { "false" }
+            if hit.truncated { "true" } else { "false" },
+            hit.score
         ));
     }
     out.push_str("]}");
@@ -561,6 +562,7 @@ mod tests {
             ext: "docx".to_string(),
             snippet: "年度预算报告".to_string(),
             truncated: false,
+            score: 1.0,
         }];
         let json = content_search_json("预算", 10, 2, &hits);
         assert!(json.starts_with("{\"schema_version\":1,\"ok\":true"));

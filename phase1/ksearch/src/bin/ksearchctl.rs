@@ -26,6 +26,7 @@ ksearchctl — 麒麟文件搜索命令行客户端
 
 状态与索引控制:
   ksearchctl status
+  ksearchctl doctor            # 诊断摘要（不输出文件名/根目录路径）
   ksearchctl pause | resume | refresh
   ksearchctl reindex
   ksearchctl ping | shutdown
@@ -41,6 +42,7 @@ EFU 文件列表:
   ksearchctl content [--limit 50] <关键词或短语...>
   ksearchctl content-status
   ksearchctl content-reindex
+  ksearchctl content-reset     # 清空内容索引后重扫
 
 保存的搜索（与界面共享 ~/.config/kylin-search/saved.tsv）:
   ksearchctl saved list
@@ -523,18 +525,19 @@ regex: content: sort: order:；详情见 README。
                 continue;
             }
             let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() != 7 {
+            if fields.len() != 8 {
                 continue;
             }
             let size: u64 = fields[1].parse().unwrap_or(0);
             let mtime_ns: i64 = fields[2].parse().unwrap_or(0);
             let ext = fields[3].to_string();
             let truncated = fields[4] == "1";
-            let path = match hex_decode(fields[5]) {
+            let score: f64 = fields[5].parse().unwrap_or(0.0);
+            let path = match hex_decode(fields[6]) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let snippet = match hex_decode(fields[6]) {
+            let snippet = match hex_decode(fields[7]) {
                 Ok(value) => String::from_utf8_lossy(&value).into_owned(),
                 Err(_) => continue,
             };
@@ -545,6 +548,7 @@ regex: content: sort: order:；详情见 README。
                 ext,
                 snippet,
                 truncated,
+                score,
             });
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -590,6 +594,169 @@ regex: content: sort: order:；详情见 README。
             for line in &lines {
                 println!("{}", line);
             }
+        }
+        Ok(0)
+    }
+
+    fn handle_doctor(ctx: &Context) -> Result<i32, String> {
+        let socket = socket_path(ctx)?;
+        let mut reply = match send_request(&socket, "STATUS") {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "doctor", error)),
+        };
+        if reply.first != "OK" {
+            return Ok(report_request_error(
+                ctx,
+                "doctor",
+                ReqErr::Local(format!("无法解析守护进程响应: {}", one_line(&reply.first))),
+            ));
+        }
+        let lines = read_until_end(&mut reply.reader)?;
+        let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for line in &lines {
+            if let Some((key, value)) = line.split_once('=') {
+                if !key.starts_with("root[")
+                    && !key.starts_with("list[")
+                    && !key.starts_with("content_dir[")
+                    && !key.starts_with("content_error[")
+                    && !key.starts_with("content_skip[")
+                {
+                    values.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+        let get = |key: &str| values.get(key).map(String::as_str).unwrap_or("");
+        let get_num = |key: &str| -> u64 { get(key).parse().unwrap_or(0) };
+        let daemon_version = get("daemon_version");
+        let protocol = get_num("protocol");
+        let roots = get_num("roots");
+        let base_files = get_num("base_files");
+        let base_segments = get_num("base_segments");
+        let base_bytes = get_num("base_bytes");
+        let generation = get_num("generation");
+        let rebuilding = get("rebuilding") == "true";
+        let paused = get("paused") == "true";
+        let reindex_count = get_num("reindex_count");
+        let reindex_failures = get_num("reindex_failures");
+        let queries = get_num("queries");
+        let uptime_secs = get_num("uptime_secs");
+        let content_enabled = get("content_enabled") == "true";
+        let content_scanning = get("content_scanning") == "true";
+        let content_indexed = get_num("content_indexed");
+        let content_errors = get_num("content_errors");
+        let content_skipped = get_num("content_skipped");
+        let content_used_bytes = get_num("content_used_bytes");
+        let content_quota_bytes = get_num("content_quota_bytes");
+        let content_dir_count = get_num("content_dir_count");
+        let mut warnings: Vec<String> = Vec::new();
+        if paused {
+            warnings.push("索引处于暂停状态".to_string());
+        }
+        if rebuilding {
+            warnings.push("索引正在重建".to_string());
+        }
+        if reindex_failures > 0 {
+            warnings.push(format!("有 {} 次重建失败", reindex_failures));
+        }
+        if content_enabled && content_errors > 0 {
+            warnings.push(format!(
+                "有 {} 个文件内容解析失败（用 content-status 查看原因）",
+                content_errors
+            ));
+        }
+        if content_enabled && content_skipped > 0 {
+            warnings.push(format!(
+                "有 {} 个文件因大小/配额被跳过（用 content-status 查看原因）",
+                content_skipped
+            ));
+        }
+        if ctx.json {
+            let mut out = String::new();
+            out.push('{');
+            out.push_str(&format!("\"schema_version\":{}", api::SCHEMA_VERSION));
+            out.push_str(",\"ok\":true,\"command\":\"doctor\",\"daemon_ok\":true");
+            out.push_str(&format!(",\"daemon_version\":{}", api::json_string(daemon_version)));
+            out.push_str(&format!(",\"protocol\":{}", protocol));
+            out.push_str(&format!(",\"schema\":{}", api::SCHEMA_VERSION));
+            out.push_str(&format!(
+                ",\"summary\":{{\"roots\":{},\"base_files\":{},\"base_segments\":{},\"base_bytes\":{},\"generation\":{},\"rebuilding\":{},\"paused\":{},\"reindex_count\":{},\"reindex_failures\":{},\"queries\":{},\"uptime_secs\":{},\"content_enabled\":{},\"content_scanning\":{},\"content_indexed\":{},\"content_errors\":{},\"content_skipped\":{},\"content_used_bytes\":{},\"content_quota_bytes\":{},\"content_dir_count\":{}}}",
+                roots,
+                base_files,
+                base_segments,
+                base_bytes,
+                generation,
+                rebuilding,
+                paused,
+                reindex_count,
+                reindex_failures,
+                queries,
+                uptime_secs,
+                content_enabled,
+                content_scanning,
+                content_indexed,
+                content_errors,
+                content_skipped,
+                content_used_bytes,
+                content_quota_bytes,
+                content_dir_count
+            ));
+            out.push_str(",\"warnings\":[");
+            for (index, warning) in warnings.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&api::json_string(warning));
+            }
+            out.push_str("]}");
+            println!("{}", out);
+        } else {
+            println!("守护进程: 可达");
+            println!("版本: {} (protocol {})", daemon_version, protocol);
+            println!(
+                "文件名索引: 根目录 {} 个，基础文件 {}，段 {}，索引 {} 字节",
+                roots, base_files, base_segments, base_bytes
+            );
+            println!(
+                "快照 generation={}，重建中={}，暂停={}，重建次数={}，重建失败={}",
+                generation, rebuilding, paused, reindex_count, reindex_failures
+            );
+            println!("查询次数: {}，运行时间: {} 秒", queries, uptime_secs);
+            if content_enabled {
+                println!(
+                    "内容搜索: 开启，目录 {} 个，已索引 {}，解析失败 {}，跳过 {}，配额 {}/{} 字节，扫描中={}",
+                    content_dir_count,
+                    content_indexed,
+                    content_errors,
+                    content_skipped,
+                    content_used_bytes,
+                    content_quota_bytes,
+                    content_scanning
+                );
+            } else {
+                println!("内容搜索: 关闭");
+            }
+            if warnings.is_empty() {
+                println!("警告: 无");
+            } else {
+                println!("警告:");
+                for warning in &warnings {
+                    println!("  - {}", warning);
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn handle_content_reset(ctx: &Context) -> Result<i32, String> {
+        let socket = socket_path(ctx)?;
+        let reply = match send_request(&socket, "CONTENT_RESET") {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "content-reset", error)),
+        };
+        if ctx.json {
+            println!("{}", api::simple_ok_json("content-reset", &reply.first));
+        } else {
+            println!("{}", reply.first);
         }
         Ok(0)
     }
@@ -1382,6 +1549,18 @@ regex: content: sort: order:；详情见 README。
                     return Err("content-reindex 不接受参数".to_string());
                 }
                 handle_content_reindex(&ctx)
+            }
+            "content-reset" => {
+                if !command_args.is_empty() {
+                    return Err("content-reset 不接受参数".to_string());
+                }
+                handle_content_reset(&ctx)
+            }
+            "doctor" => {
+                if !command_args.is_empty() {
+                    return Err("doctor 不接受参数".to_string());
+                }
+                handle_doctor(&ctx)
             }
             "lists" => {
                 if !command_args.is_empty() {

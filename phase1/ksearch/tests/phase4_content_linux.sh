@@ -175,6 +175,10 @@ B64
 base64 -d > "$CONTENT/sample_cn.pdf" <<'B64'
 JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA0MDAgMjAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA0OCA+PgpzdHJlYW0KQlQgL0YxIDIwIFRmIDIwIDEwMCBUZCA8MDAwMTAwMDIwMDAzMDAwND4gVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMCAvQmFzZUZvbnQgL1Rlc3RDSksgL0VuY29kaW5nIC9JZGVudGl0eS1IIC9EZXNjZW5kYW50Rm9udHMgWzYgMCBSXSAvVG9Vbmljb2RlIDcgMCBSID4+CmVuZG9iago2IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9DSURGb250VHlwZTIgL0Jhc2VGb250IC9UZXN0Q0pLIC9DSURTeXN0ZW1JbmZvIDw8IC9SZWdpc3RyeSAoQWRvYmUpIC9PcmRlcmluZyAoSWRlbnRpdHkpIC9TdXBwbGVtZW50IDAgPj4gL0ZvbnREZXNjcmlwdG9yIDggMCBSIC9EVyAxMDAwID4+CmVuZG9iago3IDAgb2JqCjw8IC9MZW5ndGggMzgwID4+CnN0cmVhbQovQ0lESW5pdCAvUHJvY1NldCBmaW5kcmVzb3VyY2UgYmVnaW4KMTIgZGljdCBiZWdpbgpiZWdpbmNtYXAKL0NJRFN5c3RlbUluZm8gPDwgL1JlZ2lzdHJ5IChBZG9iZSkgL09yZGVyaW5nIChVQ1MpIC9TdXBwbGVtZW50IDAgPj4gZGVmCi9DTWFwTmFtZSAvQWRvYmUtSWRlbnRpdHktVUNTIGRlZgovQ01hcFR5cGUgMiBkZWYKMSBiZWdpbmNvZGVzcGFjZXJhbmdlCjwwMDAwPiA8RkZGRj4KZW5kY29kZXNwYWNlcmFuZ2UKNCBiZWdpbmJmY2hhcgo8MDAwMT4gPDk4ODQ+CjwwMDAyPiA8N0I5Nz4KPDAwMDM+IDw2MkE1Pgo8MDAwND4gPDU0NEE+CmVuZGJmY2hhcgplbmRjbWFwCkNNYXBOYW1lIGN1cnJlbnRkaWN0IC9DTWFwIGRlZmluZXJlc291cmNlIHBvcAplbmQKZW5kCmVuZHN0cmVhbQplbmRvYmoKOCAwIG9iago8PCAvVHlwZSAvRm9udERlc2NyaXB0b3IgL0ZvbnROYW1lIC9UZXN0Q0pLIC9GbGFncyA0IC9Gb250QkJveCBbMCAtMjAwIDEwMDAgODAwXSAvSXRhbGljQW5nbGUgMCAvQXNjZW50IDgwMCAvRGVzY2VudCAtMjAwIC9DYXBIZWlnaHQgNzAwIC9TdGVtViA4MCA+PgplbmRvYmoKeHJlZgowIDkKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzMzggMDAwMDAgbiAKMDAwMDAwMDQ3MCAwMDAwMCBuIAowMDAwMDAwNjUwIDAwMDAwIG4gCjAwMDAwMDEwODAgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA5IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgoxMjQ1CiUlRU9GCg==
 B64
+printf 'rankword once
+' > "$CONTENT/rank1.txt"
+printf 'rankword rankword rankword 更多匹配
+' > "$CONTENT/rank2.txt"
 printf 'legacy 旧版文档 预算 legacycontent' > "$CONTENT/legacy.doc"
 printf 'not a pdf' > "$CONTENT/bad.pdf"
 { printf 'largecontent 预算 '; head -c 100000 /dev/zero | tr '\0' 'a'; } > "$CONTENT/big.txt"
@@ -209,7 +213,7 @@ fi
 status_json="$(ctl --json content-status)" || fail "content-status --json 失败"
 echo "$status_json" | grep -Fq '"content_enabled":true' || fail "content-status 未启用: $status_json"
 echo "$status_json" | grep -Fq "\"content_dirs\":[\"$CONTENT\"]" || fail "content-status 缺少目录: $status_json"
-echo "$status_json" | grep -Fq '"content_indexed":14' || fail "已索引文档数不是 14: $status_json"
+echo "$status_json" | grep -Fq '"content_indexed":16' || fail "已索引文档数不是 16: $status_json"
 echo "$status_json" | grep -Fq '"content_errors":1' || fail "解析失败数不是 1: $status_json"
 echo "$status_json" | grep -Fq '"content_skipped":1' || fail "跳过数不是 1: $status_json"
 echo "$status_json" | grep -Fq '"content_unsupported_types":"doc,xls,ppt,docm,xlsm,pptm,wps,et,dps"' || fail "未支持类型列表不对"
@@ -272,7 +276,32 @@ ctl --json content 'project plan' | grep -Fq '"name":"sample.pdf"' || fail "PDF 
 ctl --json content hiddenbad | grep -Fq '"count":0' || fail "HTML script 内容被错误索引"
 ctl --json content legacycontent | grep -Fq '"count":0' || fail "旧版 .doc 被错误索引"
 ctl --json content largecontent | grep -Fq '"count":0' || fail "超限文件被错误索引"
+ranked="$(ctl --json content rankword)" || fail "相关性测试查询失败"
+case "$ranked" in
+    *'"name":"rank2.txt"'*'"name":"rank1.txt"'*) ;;
+    *) fail "内容相关性排序不正确（rank2 应排在 rank1 前）: $ranked" ;;
+esac
+echo "$ranked" | grep -Fq '"score":' || fail "内容 JSON 缺少 score 字段"
 echo "PASS 内容检索：中文/英文、TXT/GB18030/UTF-16/HTML/OOXML/ODF/PDF"
+
+# 2b. 事件驱动增量：scan_interval_secs=0 时不手动 reindex 也应很快入库
+before_auto="$(content_status_value content_scan_count)"
+printf 'autoeventmark 项目计划 事件增量
+' > "$CONTENT/auto_new.txt"
+AUTO_OK=0
+for _ in $(seq 1 60); do
+    if ctl --json content autoeventmark 2>/dev/null | grep -Fq '"name":"auto_new.txt"'; then
+        AUTO_OK=1
+        break
+    fi
+    sleep 0.1
+done
+[ "$AUTO_OK" = "1" ] || fail "文件保存后事件驱动的增量内容扫描没有生效"
+if ! wait_content_scan $((before_auto + 1)) 10; then
+    fail "事件驱动内容扫描计数没有增加"
+fi
+[ "$(content_status_value content_indexed)" = "17" ] || fail "事件增量后 content_indexed 不是 17"
+echo "PASS 事件驱动内容增量"
 
 # 3. 主搜索语法 content: 与 HTTP 接口
 search_has "notes.txt" "content:预算 ext:txt" || fail "search content:预算 ext:txt 缺少 notes.txt"
@@ -302,7 +331,7 @@ start_daemon
 if ! wait_content_scan 1 20; then
     fail "重启后内容扫描没有完成"
 fi
-[ "$(content_status_value content_indexed)" = "14" ] || fail "重启后 content_indexed 不是 14"
+[ "$(content_status_value content_indexed)" = "17" ] || fail "重启后 content_indexed 不是 17"
 [ "$(content_status_value content_errors)" = "1" ] || fail "重启后 content_errors 不是 1"
 [ "$(content_status_value content_skipped)" = "1" ] || fail "重启后 content_skipped 不是 1"
 ctl --json content 预算 | grep -Fq '"name":"notes.txt"' || fail "重启后内容索引不可用"
@@ -318,7 +347,7 @@ ctl --json content persistmark | grep -Fq '"name":"notes.txt"' || fail "修改�
 if ctl --json content 'annual report' | grep -Fq '"name":"english.txt"'; then
     fail "删除的文件仍能内容搜索到"
 fi
-[ "$(content_status_value content_indexed)" = "13" ] || fail "删除后 content_indexed 不是 13"
+[ "$(content_status_value content_indexed)" = "16" ] || fail "删除后 content_indexed 不是 16"
 [ "$(content_status_value content_errors)" = "1" ] || fail "未变化的错误文件被重试或丢失"
 [ "$(content_status_value content_skipped)" = "1" ] || fail "未变化的跳过文件状态不对"
 
