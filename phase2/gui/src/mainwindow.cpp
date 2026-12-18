@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "configwizard.h"
 #include "hotkey.h"
 #include "queryworker.h"
 
@@ -9,6 +10,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -600,6 +602,9 @@ void MainWindow::buildMenus()
     m_contentCoverageAction = new QAction(QStringLiteral("内容搜索覆盖范围…"), this);
     connect(m_contentCoverageAction, &QAction::triggered, this, &MainWindow::showContentCoverage);
 
+    m_configWizardAction = new QAction(QStringLiteral("配置向导…"), this);
+    connect(m_configWizardAction, &QAction::triggered, this, &MainWindow::showConfigWizard);
+
     m_quitAction = new QAction(QStringLiteral("退出"), this);
     connect(m_quitAction, &QAction::triggered, this, &MainWindow::quitApplication);
 
@@ -608,11 +613,84 @@ void MainWindow::buildMenus()
     connect(m_savedMenu, &QMenu::aboutToShow, this, [this]() { populateSavedMenu(); });
     populateSavedMenu();
     buttonMenu->addSeparator();
+    buttonMenu->addAction(m_configWizardAction);
     buttonMenu->addAction(m_contentCoverageAction);
     buttonMenu->addAction(m_autostartAction);
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_quitAction);
     m_menuButton->setMenu(buttonMenu);
+}
+
+QString MainWindow::configFilePath() const
+{
+    if (!m_startup.daemonConfig.isEmpty()) {
+        return m_startup.daemonConfig;
+    }
+    const QByteArray xdgConfig = qgetenv("XDG_CONFIG_HOME");
+    QString base;
+    if (!xdgConfig.isEmpty()) {
+        base = QString::fromLocal8Bit(xdgConfig);
+    } else {
+        base = QDir::homePath() + QStringLiteral("/.config");
+    }
+    return base + QStringLiteral("/kylin-search/config.ini");
+}
+
+void MainWindow::showConfigWizard()
+{
+    const QString path = configFilePath();
+    ConfigWizard wizard(path, this);
+    if (wizard.exec() != QDialog::Accepted || !wizard.wasSaved()) {
+        return;
+    }
+    const QString savedMessage = QStringLiteral("配置已保存到：\n%1\n\n重启守护进程后生效。").arg(path);
+    if (!m_startup.autoLaunchDaemon) {
+        QMessageBox::information(this, QStringLiteral("配置向导"),
+                                 savedMessage + QStringLiteral("\n请手动重启 ksearchd。"));
+        return;
+    }
+    const QMessageBox::StandardButton answer = QMessageBox::question(
+        this,
+        QStringLiteral("配置已保存"),
+        savedMessage + QStringLiteral("\n现在重启守护进程吗？"),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::Yes);
+    if (answer == QMessageBox::Yes) {
+        restartDaemon();
+    }
+}
+
+void MainWindow::restartDaemon()
+{
+    m_status->setText(QStringLiteral("正在重启守护进程…"));
+    m_debounce->stop();
+    if (m_client->canConnect()) {
+        QString error;
+        if (!m_client->shutdown(&error)) {
+            m_status->setText(QStringLiteral("停止守护进程失败：%1").arg(error));
+            return;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && m_client->canConnect()) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
+            QThread::msleep(20);
+        }
+    }
+    ensureDaemon();
+    if (m_daemonStarting) {
+        m_status->setText(QStringLiteral("配置已保存，守护进程正在启动（首次扫描内容可能需要几秒）…"));
+        if (!effectiveQuery().isEmpty()) {
+            requestQuery();
+        }
+    } else if (m_client->canConnect()) {
+        m_status->setText(QStringLiteral("配置已保存，守护进程已重启"));
+        if (!effectiveQuery().isEmpty()) {
+            requestQuery();
+        }
+    } else {
+        m_status->setText(QStringLiteral("配置已保存，请手动重启守护进程"));
+    }
 }
 
 void MainWindow::showContentCoverage()
@@ -788,6 +866,7 @@ void MainWindow::setupTray()
     auto *menu = new QMenu(this);
     menu->addAction(m_showAction);
     menu->addSeparator();
+    menu->addAction(m_configWizardAction);
     menu->addAction(m_contentCoverageAction);
     menu->addAction(m_autostartAction);
     menu->addAction(m_quitAction);

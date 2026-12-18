@@ -15,11 +15,22 @@
 - 系统托盘：点击显示主窗口，菜单提供“显示主窗口”“内容搜索覆盖范围…”“开机自动启动”“退出”；
 - **内容搜索覆盖范围**：菜单/托盘“内容搜索覆盖范围…”读取守护进程状态，显示内容索引是否启用、覆盖目录、已索引类型、未索引类型（旧版 Office/WPS 等）、已索引/解析失败/跳过数量、配额占用、最近扫描错误和失败文件原因；未启用时给出 `[content]` 配置示例；
 - **保存的搜索（与 CLI 共享）**：菜单“保存的搜索”读取 `$XDG_CONFIG_HOME/kylin-search/saved.tsv`（默认 `~/.config/kylin-search/saved.tsv`，可用环境变量 `KSEARCH_SAVED_FILE` 覆盖）；点击已保存项填入并执行；“保存当前搜索…”把当前查询写入同一文件，格式与 `ksearchctl saved` 一致；
+- **配置向导**：菜单/托盘“配置向导…”可图形化编辑：
+  - 索引根目录（添加/移除目录）；
+  - 内容搜索开关、内容目录、索引类型（勾选支持的 TXT/HTML/OOXML/ODF/PDF 类型）；
+  - 单文件大小上限、内容索引配额、解析超时、周期重扫间隔、解析进程内存上限；
+  - 保存到启动参数指定的 `--config` 或默认 `~/.config/kylin-search/config.ini`，保留原有 `[general]` 内容；校验目录存在性并提示内容目录是否位于索引根目录内；保存后可询问是否立即重启守护进程（界面自动拉起模式下）；
 - “开机自动启动”只写用户级 `~/.config/autostart/ksearchgui.desktop`，不写系统目录、不需要 root；
 - 窗口关闭时驻留托盘（托盘不可用时直接退出）；`--hidden` 可在启动时只驻留托盘；
 - **自动拉起守护进程**：启动时如果 socket 连不上，会自动在图形程序同目录或 PATH 里找 `ksearchd` 并后台启动它，轮询到就绪后再发查询；首次构建索引可能需要几秒。可以通过 `--daemon <路径>`、`--config <文件>`、`--no-launch-daemon` 控制；
 - **后台查询线程**：查询在独立 QThread 中执行，界面不阻塞；输入变化时只保留最新请求，过期结果会被丢弃（同一时间只有一个在途查询）；
 - **分页/加载更多**：初始显示 100 条，命中达到上限时“加载更多”按钮可用，每次把上限翻倍，最多 5,000 条；
+- **安装/首次配置引导向导**：首次运行且没有配置文件时自动弹出（也可用 `--setup` 强制打开）：
+  1. 欢迎页说明绿色免安装和步骤；
+  2. 选择索引根目录（默认建议已有的 `~/文档`、`~/桌面`、`~/下载`，可添加/移除）；
+  3. 可选启用内容搜索，选择内容目录和索引类型；
+  4. 设置配额/解析参数，并勾选“登录时自动启动”和“创建应用菜单入口和图标”；
+  完成后保存配置、执行附加选项，并自动启动守护进程和主界面。
 - `--self-test` / `--self-test-async` / `--self-test-launch` 无头模式：不进入事件循环，执行一次查询检查结果模型（分别测试同步查询、后台查询线程、自动拉起守护进程+后台查询），可选 `--screenshot` 保存界面截图。
 
 ## 已知限制
@@ -31,6 +42,26 @@
 - 没有单实例保护，可以启动多个窗口，但守护进程本身是单实例；
 - 运行依赖系统 Qt5 5.12.x 运行库（`libQt5Core/Gui/Widgets`）和 libX11；目标麒麟已带 Qt 5.12.12；
 - 主题跟随 Qt/UKUI，没有自带图标主题回退到绘制图标；fcitx 输入法行为需要在目标机实测。
+
+## 应用菜单入口与图标安装
+
+包内 `scripts/install_app_entry.sh` 和 `icons/kylin-search.svg` 用于安装当前用户的应用菜单入口（不写系统目录、不需要 root）：
+
+```bash
+# 在包含 ksearchgui 的运行目录（或包根目录）执行
+bash scripts/install_app_entry.sh
+# 自定义程序目录
+bash scripts/install_app_entry.sh --app-dir /path/to/kylin-search
+# 卸载
+bash scripts/install_app_entry.sh --uninstall
+```
+
+安装位置：
+
+- `$XDG_DATA_HOME/applications/kylin-search.desktop`（默认 `~/.local/share/applications/`）；
+- `$XDG_DATA_HOME/icons/hicolor/scalable/apps/kylin-search.svg`。
+
+desktop 入口使用绝对路径指向 `ksearchgui` 和安装后的图标；程序目录含空格时 Exec 会正确加引号。安装后如果菜单没有立即显示，可稍候或重新登录桌面会话。
 
 ## 构建（本地 Docker）
 
@@ -61,7 +92,24 @@ bash tests/smoke_gui_linux.sh
 
 脚本会启动守护进程、用 Xvfb 运行界面自测，检查带过滤语法的查询和目录结果，并验证截图生成。
 
-## 在麒麟上运行
+## 引导安装（推荐普通用户）
+
+在解压后的程序包根目录执行：
+
+```bash
+bash setup.sh
+```
+
+脚本会：
+
+1. 把程序复制到 `~/apps/kylin-search`（可用 `--target <目录>` 指定；只写用户目录，不需要 root）；
+2. 启动 `ksearchgui --setup` 打开首次配置引导向导，选择索引目录、可选内容搜索、配额，并勾选应用菜单入口和开机自启；
+3. 向导完成后保存 `~/.config/kylin-search/config.ini`、安装应用菜单入口/图标（`scripts/install_app_entry.sh`），然后自动拉起守护进程和主界面。
+
+只想复制不打开界面：`bash setup.sh --no-launch`。  
+以后想重新配置：界面菜单 **配置向导…**，或运行 `./ksearchgui --setup`。
+
+## 在麒麟上手动运行
 
 先启动守护进程：
 
@@ -88,5 +136,9 @@ bash tests/smoke_gui_linux.sh
 - `src/mainwindow.{h,cpp}`：主窗口、结果模型、筛选侧栏、历史、预览、文件操作、托盘、自启动、保存的搜索菜单、打开/定位。
 - `src/hotkey.{h,cpp}`：X11 `XGrabKey` 全局快捷键。
 - `docker/Dockerfile`：Qt5 构建镜像。
+- `src/configwizard.{h,cpp}`：配置向导对话框与 INI 读写。
+- `icons/kylin-search.svg`：应用图标。
 - `tests/smoke_gui_linux.sh`：无头冒烟测试。
 - `tests/autostart_launch_linux.sh`：守护进程自启安装、单实例锁、界面自动拉起和后台查询测试。
+- `tests/install_app_entry_linux.sh`：应用菜单入口/图标安装与卸载测试。
+- `tests/setup_install_linux.sh`：`setup.sh` 引导安装复制/校验测试。

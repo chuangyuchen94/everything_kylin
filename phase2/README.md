@@ -15,6 +15,11 @@
 - **压测与故障演练**：新增 `scripts/phase5/stress_test.py` 压测/浸泡脚本（语料生成、构建/复用/查询/对账/内容事件耗时、RSS 采样、增量校验），以及 `tests/phase5_fault_drill_linux.sh`（doctor 隐私检查、content-reset、损坏内容索引/快照恢复、kill -9 后快照复用和启动对账）。
 - **诊断与运维**：`ksearchctl doctor [--json]` 输出索引/内容/快照统计和警告，不输出根目录路径与文件名；`ksearchctl content-reset` 清空内容索引后重扫；正常退出时清理 socket。
 - **内容搜索增强**：内容命中按短语出现次数/词频/长度归一化相关性评分排序（JSON 输出 `score`）；内容目录内的文件变化通过 inotify/对账事件触发约 1 秒内的增量内容重扫，不再只能等 60 秒周期或手动触发。
+- **引导安装与首次配置**：
+  - 程序包根目录新增 `setup.sh`：复制程序到 `~/apps/kylin-search`（可 `--target` 指定，无需 root），然后打开 `ksearchgui --setup` 首次配置引导向导；
+  - 首次运行且没有配置文件时界面也会自动弹出多页引导向导（欢迎 → 索引根目录 → 内容搜索 → 配额/选项/完成），可勾选安装应用菜单入口和开机自启，完成后自动启动守护进程和主界面；
+  - 界面菜单/托盘保留“配置向导…”：可随时编辑索引根目录、启用内容搜索、内容目录、索引类型、单文件大小上限、内容索引配额、解析超时、周期重扫间隔、解析进程内存上限；保存后提示并可在界面自动拉起模式下重启守护进程；
+  - `scripts/install_app_entry.sh` + `icons/kylin-search.svg`：安装/卸载当前用户的应用菜单入口和图标（`~/.local/share/applications/kylin-search.desktop`、`~/.local/share/icons/hicolor/scalable/apps/kylin-search.svg`），不写系统目录、不需要 root；
 - **桌面体验补齐**：
   - 左侧“筛选”侧栏：类型（文件/目录）、扩展名、大小预设、修改时间预设，自动拼接到查询条件；可一键清除；
   - 左侧“最近搜索”历史：持久化到 `~/.config/kylin-search/history.tsv`（最多 50 条，单击重跑，可清空）；
@@ -107,6 +112,8 @@ bash tests/phase5_fault_drill_linux.sh  # doctor、content-reset、损坏索引/
 # 界面测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
 bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉起、后台查询
+bash tests/install_app_entry_linux.sh  # 应用菜单入口/图标安装与卸载
+bash tests/setup_install_linux.sh      # 引导安装脚本复制与校验
 ```
 
 ## 已知边界

@@ -31,6 +31,7 @@ public:
 
     bool status(QStringList *lines, QString *error) const;
     bool preview(const QString &path, QString *text, QString *error) const;
+    bool shutdown(QString *error) const;
 
     static QByteArray hexEncode(const QByteArray &bytes);
     static QByteArray hexDecode(const QByteArray &text, bool *ok);

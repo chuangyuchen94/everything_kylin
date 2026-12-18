@@ -189,6 +189,27 @@ bool DaemonClient::status(QStringList *lines, QString *error) const
     return true;
 }
 
+bool DaemonClient::shutdown(QString *error) const
+{
+    QByteArray response;
+    if (!exchange(QByteArrayLiteral("SHUTDOWN"), &response, error)) {
+        return false;
+    }
+    const QList<QByteArray> lines = response.split('\n');
+    for (const QByteArray &rawLine : lines) {
+        const QByteArray line = rawLine.trimmed();
+        if (line.startsWith("ERR ")) {
+            if (error) *error = QString::fromUtf8(line.mid(4));
+            return false;
+        }
+        if (line.startsWith("OK")) {
+            return true;
+        }
+    }
+    if (error) *error = QStringLiteral("守护进程关闭响应不完整");
+    return false;
+}
+
 bool DaemonClient::preview(const QString &path, QString *text, QString *error) const
 {
     text->clear();

@@ -1,3 +1,4 @@
+#include "configwizard.h"
 #include "daemonclient.h"
 #include "mainwindow.h"
 
@@ -16,7 +17,7 @@ const char *kUsage =
     "\n"
     "用法:\n"
     "  ksearchgui [--socket <路径>] [--config <文件>] [--daemon <ksearchd路径>]\n"
-    "             [--no-launch-daemon] [--hidden]\n"
+    "             [--no-launch-daemon] [--hidden] [--setup]\n"
     "  ksearchgui --self-test [--socket <路径>] --pattern <查询文本> [--screenshot <png>]\n"
     "  ksearchgui --self-test-launch [--socket <路径>] [--config <文件>] [--daemon <路径>]\n"
     "             --pattern <查询文本> [--screenshot <png>]\n"
@@ -26,6 +27,7 @@ const char *kUsage =
     "  --config           守护进程未运行时启动它所用的配置文件；不传则使用默认配置（若存在）\n"
     "  --daemon           指定 ksearchd 路径；默认找同目录或 PATH 里的 ksearchd\n"
     "  --no-launch-daemon 不自动拉起守护进程\n"
+    "  --setup            打开安装/首次配置引导向导（首次运行且没有配置文件时也会自动打开）\n"
     "  --self-test        不进入事件循环，执行一次查询检查界面模型并退出（不自动拉起守护）\n"
     "  --self-test-async  与 --self-test 类似，但走后台查询线程；需先有守护进程\n"
     "  --self-test-launch 与 --self-test 类似，但会先测试自动拉起守护进程；可与 --self-test-async 组合\n";
@@ -78,6 +80,7 @@ int main(int argc, char *argv[])
     bool selfTestLaunch = false;
     bool selfTestAsync = false;
     bool noLaunch = false;
+    bool setupMode = false;
     for (int i = 1; i < args.size(); ++i) {
         const QString &argument = args.at(i);
         if (argument == QStringLiteral("--help") || argument == QStringLiteral("-h")) {
@@ -95,6 +98,8 @@ int main(int argc, char *argv[])
             selfTest = true;
         } else if (argument == QStringLiteral("--no-launch-daemon")) {
             noLaunch = true;
+        } else if (argument == QStringLiteral("--setup")) {
+            setupMode = true;
         } else if (argument == QStringLiteral("--socket") && i + 1 < args.size()) {
             socketPath = args.at(++i);
         } else if (argument.startsWith(QStringLiteral("--socket="))) {
@@ -128,6 +133,20 @@ int main(int argc, char *argv[])
             return 2;
         }
         socketPath = QString::fromLocal8Bit(runtimeDir) + QStringLiteral("/kylin-search.sock");
+    }
+
+    const QString effectiveConfigPath = !configPath.isEmpty()
+        ? expandTilde(configPath)
+        : defaultConfigPath();
+    const bool configMissing = !QFileInfo::exists(effectiveConfigPath);
+    if (!selfTest && !selfTestLaunch && (setupMode || (!hidden && configMissing))) {
+        SetupWizard wizard(effectiveConfigPath);
+        if (wizard.exec() != QDialog::Accepted || !wizard.wasSaved()) {
+            return 0;
+        }
+        if (configPath.isEmpty()) {
+            configPath = effectiveConfigPath;
+        }
     }
 
     QString daemonConfig;

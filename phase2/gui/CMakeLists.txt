@@ -12,6 +12,8 @@ add_executable(ksearchgui
     src/main.cpp
     src/mainwindow.cpp
     src/mainwindow.h
+    src/configwizard.cpp
+    src/configwizard.h
     src/daemonclient.cpp
     src/daemonclient.h
     src/queryworker.cpp

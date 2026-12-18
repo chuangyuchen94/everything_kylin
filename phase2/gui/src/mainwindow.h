@@ -91,6 +91,9 @@ private:
     void populateSavedMenu();
     void saveCurrentSearch();
     void showContentCoverage();
+    void showConfigWizard();
+    void restartDaemon();
+    QString configFilePath() const;
     void sortResults();
     void updateMoreButton();
     void refreshHistoryList();
@@ -125,6 +128,7 @@ private:
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_autostartAction = nullptr;
     QAction *m_contentCoverageAction = nullptr;
+    QAction *m_configWizardAction = nullptr;
     QAction *m_quitAction = nullptr;
     QAction *m_showAction = nullptr;
     Hotkey *m_hotkey = nullptr;
