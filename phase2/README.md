@@ -24,7 +24,7 @@
 - **诊断与运维**：`ksearchctl doctor [--json]` 输出索引/内容/快照统计和警告，不输出根目录路径与文件名；`ksearchctl content-reset` 清空内容索引后重扫；正常退出时清理 socket。
 - **内容搜索增强**：内容命中按短语出现次数/词频/长度归一化相关性评分排序（JSON 输出 `score`）；内容目录内的文件变化通过 inotify/对账事件触发约 1 秒内的增量内容重扫，不再只能等 60 秒周期或手动触发。
 - **引导安装与首次配置**：
-  - 程序包根目录新增 `setup.sh`：复制程序到 `~/apps/kylin-search`（可 `--target` 指定，无需 root），然后打开 `ksearchgui --setup` 首次配置引导向导；
+  - 程序包根目录新增 `setup.sh`：首次安装复制程序到 `~/apps/kylin-search` 并打开 `ksearchgui --setup` 引导向导；已安装时再次运行 `setup.sh` 会自动检测原安装目录、停止旧守护进程/界面、备份旧版本到 `<目录>.bak` 并原地升级，保留配置/索引/保存的搜索；支持 `--rollback` 回滚、`--setup` 强制重新配置；
   - 首次运行且没有配置文件时界面也会自动弹出多页引导向导（欢迎 → 索引根目录 → 内容搜索 → 配额/选项/完成），可勾选安装应用菜单入口和开机自启，完成后自动启动守护进程和主界面；
   - 界面菜单/托盘保留“配置向导…”：可随时编辑索引根目录、启用内容搜索、内容目录、索引类型、单文件大小上限、内容索引配额、解析超时、周期重扫间隔、解析进程内存上限；保存后提示并可在界面自动拉起模式下重启守护进程；
   - `scripts/install_app_entry.sh` + `icons/kylin-search.svg`：安装/卸载当前用户的应用菜单入口和图标（`~/.local/share/applications/kylin-search.desktop`、`~/.local/share/icons/hicolor/scalable/apps/kylin-search.svg`），不写系统目录、不需要 root；

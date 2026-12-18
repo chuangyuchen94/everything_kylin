@@ -267,7 +267,7 @@ ksearchctl unimport-efu 项目清单
 
 ## 协议和客户端
 
-Unix socket 行协议（`protocol=1`，`ksearchd` 0.8.0）：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.9.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
 - `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；

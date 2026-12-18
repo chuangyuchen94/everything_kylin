@@ -94,7 +94,7 @@ bash tests/smoke_gui_linux.sh
 
 脚本会启动守护进程、用 Xvfb 运行界面自测，检查带过滤语法的查询和目录结果，并验证截图生成。
 
-## 引导安装（推荐普通用户）
+## 引导安装与升级（推荐普通用户）
 
 在解压后的程序包根目录执行：
 
@@ -104,11 +104,19 @@ bash setup.sh
 
 脚本会：
 
-1. 把程序复制到 `~/apps/kylin-search`（可用 `--target <目录>` 指定；只写用户目录，不需要 root）；
+1. **首次安装**：把程序复制到 `~/apps/kylin-search`（可用 `--target <目录>` 指定；只写用户目录，不需要 root）；
 2. 启动 `ksearchgui --setup` 打开首次配置引导向导，选择索引目录、可选内容搜索、配额，并勾选应用菜单入口和开机自启；
 3. 向导完成后保存 `~/.config/kylin-search/config.ini`、安装应用菜单入口/图标（`scripts/install_app_entry.sh`），然后自动拉起守护进程和主界面。
 
-只想复制不打开界面：`bash setup.sh --no-launch`。  
+**升级（已安装过）**：直接解压新版本包并再次运行 `bash setup.sh` 即可（不需要写 `--target` 或 `--no-launch`）：
+
+- 脚本会从应用菜单入口 `kylin-search.desktop` 自动检测已有安装目录（否则用 `~/apps/kylin-search`）；
+- 停止旧的守护进程/界面，把旧程序目录备份为 `<安装目录>.bak`，用新版本替换；
+- 保留 `~/.config/kylin-search` 和 `~/.local/share/kylin-search` 里的配置、历史、保存的搜索和索引；
+- 配置已存在时直接启动新版本界面，不再重复弹出配置向导（需要重新配置可加 `--setup`）；
+- 升级后如需回退：`bash setup.sh --rollback`（会把 `.bak` 换回并保留当前版本作为新备份）。
+
+只想复制/升级不启动界面：`bash setup.sh --no-launch`。  
 以后想重新配置：界面菜单 **配置向导…**，或运行 `./ksearchgui --setup`。
 
 ## 在麒麟上手动运行
