@@ -86,6 +86,15 @@ echo "$output" | grep -q '^count=1$' || fail "目录查询结果数量不是 1: 
 echo "$output" | grep -q '报告文件夹' || fail "目录查询结果不是 报告文件夹: $output"
 echo "PASS 界面自测：目录结果"
 
+output="$(run_gui --socket "$SOCK" --self-test-help --screenshot "$TMP/help.png" 2>"$TMP/gui.err")"
+status=$?
+if [ "$status" -ne 0 ]; then
+    fail "帮助手册自测失败 (exit $status): $(cat "$TMP/gui.err" 2>/dev/null)"
+fi
+echo "$output" | grep -q '^help_loaded=1$' || fail "内嵌使用手册没有加载: $output"
+[ -s "$TMP/help.png" ] || fail "没有生成帮助窗口截图"
+echo "PASS 界面自测：内嵌使用手册可加载、锚点可跳转并生成截图"
+
 "$CTL" --socket "$SOCK" shutdown >/dev/null 2>&1 || true
 sleep 0.2
 kill "$PID" 2>/dev/null || true

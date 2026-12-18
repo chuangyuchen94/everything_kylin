@@ -26,6 +26,7 @@
 #include <QIcon>
 #include <QInputDialog>
 #include <QItemSelectionModel>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -674,6 +675,10 @@ void MainWindow::buildMenus()
     m_configWizardAction = new QAction(QStringLiteral("配置向导…"), this);
     connect(m_configWizardAction, &QAction::triggered, this, &MainWindow::showConfigWizard);
 
+    m_helpAction = new QAction(QStringLiteral("使用手册"), this);
+    m_helpAction->setShortcut(QKeySequence(QStringLiteral("F1")));
+    connect(m_helpAction, &QAction::triggered, this, &MainWindow::showHelp);
+
     m_quitAction = new QAction(QStringLiteral("退出"), this);
     connect(m_quitAction, &QAction::triggered, this, &MainWindow::quitApplication);
 
@@ -691,6 +696,8 @@ void MainWindow::buildMenus()
     maintenanceMenu->addAction(QStringLiteral("打开配置目录"), this, &MainWindow::openConfigDirectory);
     maintenanceMenu->addAction(QStringLiteral("打开数据目录"), this, &MainWindow::openDataDirectory);
     buttonMenu->addAction(m_autostartAction);
+    QMenu *helpMenu = buttonMenu->addMenu(QStringLiteral("帮助"));
+    helpMenu->addAction(m_helpAction);
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_quitAction);
     m_menuButton->setMenu(buttonMenu);
@@ -960,6 +967,7 @@ void MainWindow::setupTray()
     menu->addAction(m_configWizardAction);
     menu->addAction(m_contentCoverageAction);
     menu->addAction(m_autostartAction);
+    menu->addAction(m_helpAction);
     menu->addAction(m_quitAction);
     m_tray->setContextMenu(menu);
     connect(m_tray, &QSystemTrayIcon::activated, this, &MainWindow::onTrayActivated);
@@ -2140,6 +2148,37 @@ QString MainWindow::autostartFilePath() const
 bool MainWindow::autostartEnabled() const
 {
     return QFile::exists(autostartFilePath());
+}
+
+void MainWindow::showHelp()
+{
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("麒麟文件搜索 使用手册"));
+    dialog->resize(920, 720);
+
+    auto *layout = new QVBoxLayout(dialog);
+    auto *browser = new QTextBrowser(dialog);
+    browser->setOpenExternalLinks(true);
+    browser->setSource(QUrl(QStringLiteral("qrc:/manual.html")));
+    if (browser->document()->isEmpty()) {
+        QFile manual(QStringLiteral(":/manual.html"));
+        if (manual.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            browser->setHtml(QString::fromUtf8(manual.readAll()));
+        } else {
+            browser->setPlainText(QStringLiteral("使用手册资源缺失，请从程序包的 docs/user-manual.html 查看。"));
+        }
+    }
+    layout->addWidget(browser, 1);
+
+    auto *buttons = new QHBoxLayout();
+    buttons->addStretch(1);
+    auto *closeButton = new QPushButton(QStringLiteral("关闭"), dialog);
+    connect(closeButton, &QPushButton::clicked, dialog, &QDialog::accept);
+    buttons->addWidget(closeButton);
+    layout->addLayout(buttons);
+
+    dialog->show();
 }
 
 void MainWindow::quitApplication()

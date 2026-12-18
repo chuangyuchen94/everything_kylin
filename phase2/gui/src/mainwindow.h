@@ -85,6 +85,7 @@ private slots:
     void copySelectedPath();
     void copySelectedName();
     void toggleAutostart(bool enabled);
+    void showHelp();
     void quitApplication();
 
 private:
@@ -136,6 +137,7 @@ private:
     QAction *m_autostartAction = nullptr;
     QAction *m_contentCoverageAction = nullptr;
     QAction *m_configWizardAction = nullptr;
+    QAction *m_helpAction = nullptr;
     QAction *m_quitAction = nullptr;
     QAction *m_showAction = nullptr;
     Hotkey *m_hotkey = nullptr;

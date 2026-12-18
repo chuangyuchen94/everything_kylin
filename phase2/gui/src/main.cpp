@@ -3,12 +3,15 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QPixmap>
+#include <QScrollBar>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QTextBrowser>
 #include <QTextStream>
 
 namespace {
@@ -21,6 +24,7 @@ const char *kUsage =
     "  ksearchgui --self-test [--socket <路径>] --pattern <查询文本> [--screenshot <png>]\n"
     "  ksearchgui --self-test-launch [--socket <路径>] [--config <文件>] [--daemon <路径>]\n"
     "             --pattern <查询文本> [--screenshot <png>]\n"
+    "  ksearchgui --self-test-help [--screenshot <png>]\n"
     "\n"
     "默认 socket: $XDG_RUNTIME_DIR/kylin-search.sock\n"
     "  --hidden           启动后只驻留托盘，不显示主窗口\n"
@@ -30,7 +34,8 @@ const char *kUsage =
     "  --setup            打开安装/首次配置引导向导（首次运行且没有配置文件时也会自动打开）\n"
     "  --self-test        不进入事件循环，执行一次查询检查界面模型并退出（不自动拉起守护）\n"
     "  --self-test-async  与 --self-test 类似，但走后台查询线程；需先有守护进程\n"
-    "  --self-test-launch 与 --self-test 类似，但会先测试自动拉起守护进程；可与 --self-test-async 组合\n";
+    "  --self-test-launch 与 --self-test 类似，但会先测试自动拉起守护进程；可与 --self-test-async 组合\n"
+    "  --self-test-help   不进入事件循环，检查内嵌使用手册可加载、可跳转锚点并退出\n";
 
 QString expandTilde(const QString &path)
 {
@@ -79,6 +84,7 @@ int main(int argc, char *argv[])
     bool selfTest = false;
     bool selfTestLaunch = false;
     bool selfTestAsync = false;
+    bool selfTestHelp = false;
     bool noLaunch = false;
     bool setupMode = false;
     for (int i = 1; i < args.size(); ++i) {
@@ -96,6 +102,8 @@ int main(int argc, char *argv[])
         } else if (argument == QStringLiteral("--self-test-async")) {
             selfTestAsync = true;
             selfTest = true;
+        } else if (argument == QStringLiteral("--self-test-help")) {
+            selfTestHelp = true;
         } else if (argument == QStringLiteral("--no-launch-daemon")) {
             noLaunch = true;
         } else if (argument == QStringLiteral("--setup")) {
@@ -139,7 +147,7 @@ int main(int argc, char *argv[])
         ? expandTilde(configPath)
         : defaultConfigPath();
     const bool configMissing = !QFileInfo::exists(effectiveConfigPath);
-    if (!selfTest && !selfTestLaunch && (setupMode || (!hidden && configMissing))) {
+    if (!selfTest && !selfTestLaunch && !selfTestHelp && (setupMode || (!hidden && configMissing))) {
         SetupWizard wizard(effectiveConfigPath);
         if (wizard.exec() != QDialog::Accepted || !wizard.wasSaved()) {
             return 0;
@@ -164,6 +172,50 @@ int main(int argc, char *argv[])
     GuiStartup startup;
     startup.daemonPath = daemonPath.isEmpty() ? QString() : expandTilde(daemonPath);
     startup.daemonConfig = daemonConfig;
+
+    if (selfTestHelp) {
+        startup.autoLaunchDaemon = false;
+        MainWindow window(&client, false, startup);
+        window.show();
+        const bool invoked = QMetaObject::invokeMethod(&window, "showHelp", Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        QDialog *dialog = window.findChild<QDialog *>();
+        QTextBrowser *browser = dialog ? dialog->findChild<QTextBrowser *>() : nullptr;
+        bool ok = invoked && dialog && browser;
+        QString error;
+        if (!ok) {
+            error = QStringLiteral("帮助对话框或手册视图没有创建");
+        } else if (!browser->toPlainText().contains(QStringLiteral("查询语法"))
+                   || !browser->toPlainText().contains(QStringLiteral("内容搜索"))) {
+            ok = false;
+            error = QStringLiteral("内嵌手册内容没有加载");
+        } else {
+            browser->scrollToAnchor(QStringLiteral("syntax"));
+            QCoreApplication::processEvents();
+            if (browser->verticalScrollBar()->value() <= 0) {
+                ok = false;
+                error = QStringLiteral("手册目录锚点跳转无效");
+            }
+        }
+        if (ok && !screenshotPath.isEmpty()) {
+            const QPixmap pixmap = dialog->grab();
+            if (!pixmap.save(screenshotPath)) {
+                ok = false;
+                error = QStringLiteral("无法保存帮助窗口截图");
+            }
+        }
+        QTextStream out(stdout);
+        out.setCodec("UTF-8");
+        out << "help_loaded=" << (ok ? 1 : 0) << "\n";
+        if (!ok) {
+            QTextStream(stderr) << error << "\n";
+        }
+        out.flush();
+        if (dialog) {
+            dialog->close();
+        }
+        return ok ? 0 : 1;
+    }
 
     if (selfTest || selfTestLaunch) {
         if (pattern.isEmpty()) {

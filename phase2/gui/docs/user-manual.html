@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>麒麟文件搜索 使用手册</title>
+</head>
+<body>
+<a name="top"></a>
+<h1>麒麟文件搜索 使用手册</h1>
+<p style="color:#666">适用于银河麒麟桌面 V10 2503（UKUI / X11，x86_64）· 版本 0.11.0</p>
+
+<h2>目录</h2>
+<ul>
+<li><a href="#quickstart">1. 快速开始</a></li>
+<li><a href="#install">2. 安装、升级与卸载</a></li>
+<li><a href="#window">3. 界面说明</a></li>
+<li><a href="#syntax">4. 查询语法速查</a></li>
+<li><a href="#content">5. 内容搜索</a></li>
+<li><a href="#config">6. 配置项与数据位置</a></li>
+<li><a href="#cli">7. 命令行与自动化接口</a></li>
+<li><a href="#faq">8. 常见问题与排查</a></li>
+<li><a href="#privacy">9. 隐私、安全与支持范围</a></li>
+<li><a href="#keys">10. 快捷键速查</a></li>
+</ul>
+
+<a name="quickstart"></a>
+<h2>1. 快速开始</h2>
+<ol>
+<li>解压程序包到用户目录（例如 <code>~/apps/kylin-search</code>），不需要 root。</li>
+<li>在包目录运行 <code>bash setup.sh</code>，按首次配置向导选择索引目录、是否启用内容搜索以及配额；向导可同时创建应用菜单入口和开机自启。</li>
+<li>从应用菜单“麒麟文件搜索”或运行 <code>~/apps/kylin-search/ksearchgui</code> 启动界面。</li>
+<li>在搜索框输入关键字，例如 <code>报告</code>、<code>ext:pdf 报告</code>、<code>type:dir 项目</code>、<code>content:预算</code>。</li>
+<li>双击打开文件；右键可以打开所在文件夹、复制路径、查看属性、移到回收站或永久删除。</li>
+</ol>
+<p>按 <code>Ctrl+Alt+F</code> 可随时显示主窗口并聚焦搜索框；关闭窗口默认缩到系统托盘。</p>
+
+<a name="install"></a>
+<h2>2. 安装、升级与卸载</h2>
+<h3>首次安装</h3>
+<pre>cd 解压后的程序包目录
+bash setup.sh</pre>
+<ul>
+<li><code>setup.sh</code> 会把程序复制到 <code>~/apps/kylin-search</code>（可用 <code>--target</code> 指定其他目录），然后打开首次配置向导；</li>
+<li>只想复制文件、不打开界面：<code>bash setup.sh --no-launch</code>；</li>
+<li>程序只写入当前用户目录（<code>~</code>），不修改系统目录，不需要 root。</li>
+</ul>
+<h3>日常升级</h3>
+<p>解压新版本包后，直接运行或双击新包根目录的 <code>setup.sh</code>：</p>
+<pre>bash setup.sh</pre>
+<ul>
+<li>自动从应用菜单入口或默认目录检测已有安装；</li>
+<li>停止旧守护进程和界面，将旧程序目录备份为 <code>&lt;安装目录&gt;.bak</code>（默认 <code>~/apps/kylin-search.bak</code>）；</li>
+<li>替换新程序版本，保留 <code>~/.config/kylin-search</code> 与 <code>~/.local/share/kylin-search</code> 中的配置、历史、保存的搜索和索引；</li>
+<li>已有配置时直接启动新界面；需要重新打开配置向导可加 <code>--setup</code>。</li>
+</ul>
+<p>如果升级后需要回退：</p>
+<pre>bash setup.sh --rollback</pre>
+<p>回滚会把 <code>.bak</code> 换回，并把当前版本留作新的备份。</p>
+<h3>卸载</h3>
+<ol>
+<li>界面菜单取消“开机自动启动”，托盘右键退出界面；</li>
+<li>停止守护进程：<code>~/apps/kylin-search/ksearchctl shutdown</code>；</li>
+<li>运行 <code>bash scripts/install_app_entry.sh --uninstall</code> 移除应用菜单入口和图标；</li>
+<li>删除 <code>~/apps/kylin-search</code>、<code>~/.config/kylin-search</code>、<code>~/.local/share/kylin-search</code>（删除前确认不再需要配置、历史和索引）。</li>
+</ol>
+
+<a name="window"></a>
+<h2>3. 界面说明</h2>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>区域</th><th>说明</th></tr>
+<tr><td>搜索框</td><td>输入文件名或查询表达式，停止输入后约 60 ms 自动查询；按回车立即查询并记录历史。</td></tr>
+<tr><td>筛选侧栏</td><td>可按类型（文件/目录）、扩展名、大小预设、修改时间预设筛选；条件自动拼接到查询表达式，可一键“清除筛选”。</td></tr>
+<tr><td>最近搜索</td><td>保存完整的已提交查询（最多 50 条）；单击重新执行；底部可“清空历史”。</td></tr>
+<tr><td>结果表格</td><td>名称、完整路径（中间省略，悬停看全文）、大小、修改时间、来源（基础/增量/导入）。点击列头按该列排序（再点切换升/降序）。</td></tr>
+<tr><td>加载更多</td><td>初始显示 100 条；命中达到上限时按钮可用，每次把上限翻倍，最多 5,000 条。</td></tr>
+<tr><td>预览面板</td><td>显示选中结果的属性；对已建立内容索引的文件显示命中摘要，并用黄色高亮当前查询的 <code>content:</code> 关键词。</td></tr>
+<tr><td>系统托盘</td><td>点击显示主窗口；菜单提供显示主窗口、配置向导、内容搜索覆盖范围、维护、开机自动启动、使用手册和退出。</td></tr>
+<tr><td>菜单</td><td>保存的搜索（含“管理保存的搜索…”）、配置向导、内容搜索覆盖范围、维护（诊断状态/重置内容索引/打开配置目录/打开数据目录）、开机自动启动、帮助、退出。</td></tr>
+</table>
+<h3>结果操作</h3>
+<ul>
+<li>双击打开文件/目录；右键“打开所在文件夹”优先调用系统文件管理器接口；</li>
+<li>右键复制路径、复制文件名；单选右键“属性”查看详细信息；</li>
+<li>单选或 Ctrl/Shift 多选后右键可批量复制路径/文件名、批量属性汇总、批量移到回收站、批量永久删除（二次确认）；</li>
+<li>支持把结果拖出到文件管理器或桌面（多选时携带全部选中文件）；</li>
+<li>“移到回收站”按 XDG Trash 规范写入 <code>~/.local/share/Trash</code>，可从系统回收站恢复；永久删除不可恢复。</li>
+</ul>
+
+<a name="syntax"></a>
+<h2>4. 查询语法速查</h2>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>写法</th><th>含义</th><th>示例</th></tr>
+<tr><td>多个词</td><td>同时包含（AND）</td><td><code>报告 预算</code></td></tr>
+<tr><td><code>|</code></td><td>任意一个（OR）</td><td><code>报告 | 方案</code></td></tr>
+<tr><td><code>!词</code></td><td>排除（NOT）</td><td><code>报告 !草稿</code></td></tr>
+<tr><td><code>( )</code></td><td>分组</td><td><code>(报告 | 方案) !草稿</code></td></tr>
+<tr><td><code>"..."</code></td><td>完整子串（引号内空格不拆词）</td><td><code>"alpha beta"</code></td></tr>
+<tr><td><code>*</code> <code>?</code></td><td>通配符：任意字符 / 单个字符</td><td><code>rep*.txt</code>、<code>re?ort</code></td></tr>
+<tr><td><code>ext:</code></td><td>扩展名，逗号分隔多个</td><td><code>ext:pdf,docx</code></td></tr>
+<tr><td><code>type:</code></td><td><code>file</code> / <code>dir</code></td><td><code>type:dir 项目</code></td></tr>
+<tr><td><code>size:</code></td><td>大小比较，单位 b/k/m/g（1024 进制）</td><td><code>size:&gt;10m</code>、<code>size:&lt;=512k</code></td></tr>
+<tr><td><code>dm:</code></td><td>修改日期比较 YYYY-MM-DD（UTC 日期）</td><td><code>dm:&gt;=2026-01-01</code></td></tr>
+<tr><td><code>path:</code></td><td>路径包含关键字（含父目录）</td><td><code>path:项目</code></td></tr>
+<tr><td><code>regex:</code></td><td>文件名正则；默认区分大小写，可写 <code>(?i)</code>；含 <code>| ! ( )</code> 或空格时请加双引号</td><td><code>regex:"^报告.*\.pdf$"</code></td></tr>
+<tr><td><code>content:</code></td><td>正文内容过滤，可与其它条件组合</td><td><code>ext:pdf content:预算</code></td></tr>
+<tr><td><code>sort:</code> / <code>order:</code></td><td>排序字段 name/path/size/dm/type，asc/desc</td><td><code>ext:pdf sort:size order:desc</code></td></tr>
+</table>
+<p>提示：匹配默认 Unicode NFKC + 小写折叠（全角/半角、NFC/NFD 等价）；<code>| ! ( )</code> 是运算符，双引号必须成对；简单单词走索引快速路径，复杂表达式会扫描条目。</p>
+
+<a name="content"></a>
+<h2>5. 内容搜索</h2>
+<h3>启用与覆盖范围</h3>
+<p>默认关闭，只对配置的内容目录和文档类型解析正文；关闭时不建内容索引、不启动解析进程、零额外占用。可在“配置向导”勾选“启用内容搜索”并添加内容目录/类型。内容目录最好位于索引根目录内，这样 <code>content:</code> 过滤可直接合并到文件名搜索结果。</p>
+<p>界面“内容搜索覆盖范围…”显示：覆盖目录、已索引类型、未索引类型、已索引/解析失败/跳过数量、配额占用、失败原因。也可用 <code>ksearchctl content-status</code>。</p>
+<h3>支持格式</h3>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>类型</th><th>说明</th></tr>
+<tr><td>txt/md/markdown/log/csv/json/xml</td><td>UTF-8、UTF-16 LE/BE、GB18030/GBK 自动识别</td></tr>
+<tr><td>html/htm</td><td>去标签、解码常见实体、跳过 script/style/注释</td></tr>
+<tr><td>docx/xlsx/pptx</td><td>OOXML 文本提取；XLSX 跳过公式文本，只取单元格文本/值</td></tr>
+<tr><td>odt/ods/odp</td><td>ODF content.xml 文本</td></tr>
+<tr><td>pdf</td><td>文本型 PDF（含带 ToUnicode 的中文 PDF）；加密 PDF 会记录“已加密”失败原因；扫描件/纯图片 PDF 不做 OCR</td></tr>
+<tr><td>不支持</td><td>旧版 Office：doc/xls/ppt；WPS 私有格式：wps/et/dps；宏格式；图片/音视频</td></tr>
+</table>
+<h3>内容查询语法</h3>
+<ul>
+<li><code>content:预算</code>：中文按二元组匹配，单字（如 <code>content:报</code>）走中文单字倒排；</li>
+<li><code>content:"annual report"</code>：英文词/短语（按词序连续）；</li>
+<li><code>content:rep*</code>、<code>content:te?t</code>：通配符；</li>
+<li><code>content:re:预算.{0,2}报告</code> 或 <code>content:"re:预算.{0,2}报告"</code>：以 <code>re:</code> 或 <code>regex:</code> 开头按正则搜索归一化正文；</li>
+<li><code>content:预算 content:报告</code>（AND）或 <code>content:预算 | content:报告</code>（OR）：多个内容条件；</li>
+<li>近邻查询 <code>"预算 报告"~2</code>（词按顺序、间隔不超过 1+N 个 token）目前通过直接内容查询接口 <code>ksearchctl content</code> 或 <code>/v1/content</code> 使用；</li>
+<li>结果按命中次数/词频/长度计算相关性排序（JSON 含 <code>score</code>），同分按路径。</li>
+</ul>
+<pre>示例：
+./ksearchctl content 预算
+./ksearchctl content "annual report"
+./ksearchctl content rep*
+./ksearchctl content 're:预算.{0,2}报告'
+./ksearchctl content '"预算 报告"~2'
+./ksearchctl search 'content:预算 ext:pdf'
+./ksearchctl search 'content:"annual report" type:file'</pre>
+<h3>配置项（[content]）</h3>
+<pre>[content]
+enabled = true
+dir = ~/文档
+dir = ~/桌面
+max_file_size = 10485760      # 单文件上限（字节）
+max_index_bytes = 268435456   # 内容索引配额（0 不限）
+parse_timeout_secs = 10
+scan_interval_secs = 60       # 周期重扫（0 仅启动/手动）
+worker_memory_mb = 256        # 单个解析进程内存上限
+workers = 2                   # 并行解析 worker 数（1..16）
+worker_nice = 10              # 进程 nice（0..19，越大越让出 CPU）
+throttle_ms = 0               # 文件间限速休眠（毫秒）
+types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf</pre>
+<ul>
+<li>内容目录/类型/配额等修改可执行 <code>ksearchctl reload</code> 热重载（GUI 配置向导保存后会自动尝试）；根目录、exclude、data_dir 变化需重启守护进程；</li>
+<li>内容索引格式为 v2，启动时直接加载持久化 postings 与单字倒排；旧 v1 索引会自动重建一次；</li>
+<li>解析在独立 worker 进程中进行，带内存/CPU 限制和超时；崩溃/超时只影响当前文件并自动重启 worker；</li>
+<li>单个坏文件修复后用 <code>ksearchctl content-retry &lt;文件路径&gt;</code> 重试；<code>content-reset</code> 清空内容索引后重扫。</li>
+</ul>
+
+<a name="config"></a>
+<h2>6. 配置项与数据位置</h2>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>内容</th><th>默认位置</th></tr>
+<tr><td>配置文件</td><td><code>~/.config/kylin-search/config.ini</code>（或在界面/启动时用 <code>--config</code> 指定）</td></tr>
+<tr><td>保存的搜索</td><td><code>~/.config/kylin-search/saved.tsv</code>（CLI 与界面共享）</td></tr>
+<tr><td>最近搜索历史</td><td><code>~/.config/kylin-search/history.tsv</code></td></tr>
+<tr><td>索引/内容索引/导入列表</td><td><code>~/.local/share/kylin-search/</code>（内容索引在 <code>content/index.bin</code>）</td></tr>
+<tr><td>界面开机自启</td><td><code>~/.config/autostart/ksearchgui.desktop</code></td></tr>
+<tr><td>守护进程自启</td><td><code>~/.config/autostart/ksearchd.desktop</code>（命令行 <code>--install-autostart</code> 时）</td></tr>
+<tr><td>应用菜单入口/图标</td><td><code>~/.local/share/applications/kylin-search.desktop</code>、<code>~/.local/share/icons/hicolor/scalable/apps/kylin-search.svg</code></td></tr>
+<tr><td>socket</td><td><code>$XDG_RUNTIME_DIR/kylin-search.sock</code></td></tr>
+</table>
+<p><code>[general]</code> 常用项：<code>data_dir</code>、<code>socket</code>、<code>segment_size</code>、<code>reindex_threshold</code>、<code>periodic_reindex_secs</code>、<code>reconcile_interval_secs</code>、<code>exclude</code>、<code>http_bind</code>、<code>http_token</code>、<code>http_allow_remote</code>。多个 <code>[root]</code> 节可配置多个索引根目录；<code>exclude</code> 为绝对路径直接排除，相对路径按每个根目录解析。配置模板见包内 <code>config.example.ini</code>。</p>
+
+<a name="cli"></a>
+<h2>7. 命令行与自动化接口</h2>
+<p>默认 socket 为 <code>$XDG_RUNTIME_DIR/kylin-search.sock</code>，可用 <code>--socket</code> 指定；所有命令支持 <code>--json</code> 输出稳定 JSON（<code>schema_version=1</code>）。</p>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>命令</th><th>作用</th></tr>
+<tr><td><code>ksearchctl search [--limit 50] &lt;表达式&gt;</code></td><td>新查询语法搜索</td></tr>
+<tr><td><code>ksearchctl query [--mode auto|prefix|substring|scan] &lt;文本&gt;</code></td><td>旧文件名快速查询（兼容）</td></tr>
+<tr><td><code>ksearchctl status</code> / <code>doctor [--json]</code></td><td>状态 / 诊断摘要（不输出路径和文件名）</td></tr>
+<tr><td><code>ksearchctl pause|resume|refresh|reload</code></td><td>暂停、恢复、目录对账刷新、热重载 content 配置</td></tr>
+<tr><td><code>ksearchctl reindex</code></td><td>全量重建文件名索引</td></tr>
+<tr><td><code>ksearchctl content [--limit] &lt;查询&gt;</code></td><td>内容检索（返回路径、扩展名、摘要、score）</td></tr>
+<tr><td><code>ksearchctl content-status</code></td><td>内容覆盖范围、统计、失败/跳过原因</td></tr>
+<tr><td><code>ksearchctl content-reindex|content-retry &lt;路径&gt;|content-reset</code></td><td>重扫内容 / 单文件重试 / 清空内容索引重扫</td></tr>
+<tr><td><code>ksearchctl lists|import-efu &lt;文件&gt; [--name]|export-efu &lt;文件&gt;|unimport-efu &lt;名称&gt;</code></td><td>EFU 导入导出与管理</td></tr>
+<tr><td><code>ksearchctl saved list|add|remove|run</code></td><td>保存的搜索（与界面共享）</td></tr>
+<tr><td><code>ksearchctl roots list|add|remove</code></td><td>查看/编辑配置里的索引根目录（改后需重启守护进程）</td></tr>
+<tr><td><code>ksearchctl ping|shutdown|version</code></td><td>连通性、优雅退出、版本</td></tr>
+</table>
+<h3>HTTP JSON 接口（默认关闭）</h3>
+<p>守护进程加 <code>--http-bind 127.0.0.1:8765</code>（或配置 <code>http_bind</code>）开启；建议只绑定回环地址。支持 <code>GET /v1/health</code>、<code>/v1/status</code>、<code>/v1/search?q=&amp;limit=&amp;threads=</code>、<code>/v1/content?q=&amp;limit=</code>、<code>/v1/content/status</code>、<code>/v1/lists</code>。设置 <code>http_token</code>/<code>--http-token</code>/<code>KSEARCH_HTTP_TOKEN</code> 后需带 <code>Authorization: Bearer &lt;令牌&gt;</code>；非回环绑定必须显式 <code>--http-allow-remote</code> 并带令牌，且文件名/查询内容为明文传输。</p>
+<pre>curl --get 'http://127.0.0.1:8765/v1/content' \
+  -H 'Authorization: Bearer &lt;令牌&gt;' \
+  --data-urlencode 'q=预算' --data-urlencode 'limit=10'</pre>
+
+<a name="faq"></a>
+<h2>8. 常见问题与排查</h2>
+<ul>
+<li><b>界面提示无法连接守护进程</b>：确认 <code>ksearchd</code> 与 <code>ksearchgui</code> 同目录，或用 <code>--daemon &lt;路径&gt;</code>；也可手动运行 <code>ksearchd --config ~/.config/kylin-search/config.ini</code> 查看输出。</li>
+<li><b>启动报“根目录不可用”</b>：配置里的 <code>[root] path</code> 必须存在且为目录，可打开“配置向导”修正。</li>
+<li><b>根目录变化后 reload 报错</b>：根目录/exclude/data_dir 变化需要重启守护进程；只有内容目录/类型/配额等可热重载。</li>
+<li><b>内容搜索没有结果</b>：确认已启用并配置了内容目录，且文件类型在支持列表；查看“内容搜索覆盖范围…”中的失败/跳过原因；PDF 扫描件无文本。</li>
+<li><b>某文件解析失败</b>：修复文件后执行 <code>ksearchctl content-retry &lt;路径&gt;</code>；或“维护 → 重置内容索引…”全部重扫。</li>
+<li><b>搜索历史出现很多前缀</b>：旧版本问题已修复；点击“最近搜索”下方“清空历史”一次，之后仅在回车/停止输入约 1.2 秒后记录。</li>
+<li><b>Ctrl+Alt+F 不生效</b>：仅支持 X11 会话；Wayland 下会自动禁用。</li>
+<li><b>开机自启动失败</b>：检查 <code>~/.config/autostart</code> 是否存在且当前用户可写；新版已自动修复权限并重试，也可在界面重新勾选“开机自动启动”。</li>
+<li><b>内容索引升级后首次变慢</b>：内容索引 v2 与旧 v1 不兼容，首次启动会记录日志并自动重建一次。</li>
+</ul>
+
+<a name="privacy"></a>
+<h2>9. 隐私、安全与支持范围</h2>
+<ul>
+<li>程序不需要 root，不写系统目录；索引、配置和日志都在当前用户目录；</li>
+<li>内容搜索只读取用户配置的内容目录和类型；文件名/内容不会上传网络；HTTP 默认关闭，开启后默认只监听回环地址，可用令牌保护；</li>
+<li><code>ksearchctl doctor</code> 默认不输出根目录路径和文件名；</li>
+<li>明确不支持：OCR、旧版二进制 Office（doc/xls/ppt）、WPS 私有格式（wps/et/dps）、Windows 共享/移动盘自动索引、多用户共享索引、root 系统服务；ETP 线协议目前未实现也不声称兼容，替代接口是 CLI JSON、回环 HTTP JSON 与 EFU；</li>
+<li>已知限制：单 worker 内存/超时限制下超大文档只索引前 512 KiB/100,000 token；复杂布尔查询一次性扫描；文件名/内容目录等配置变化部分需重启。</li>
+</ul>
+
+<a name="keys"></a>
+<h2>10. 快捷键速查</h2>
+<table border="1" cellspacing="0" cellpadding="4">
+<tr><th>操作</th><th>快捷键</th></tr>
+<tr><td>显示主窗口并聚焦搜索框</td><td><code>Ctrl+Alt+F</code>（X11）</td></tr>
+<tr><td>立即执行搜索 / 记录历史</td><td><code>Enter</code></td></tr>
+<tr><td>打开使用手册</td><td><code>F1</code></td></tr>
+<tr><td>多选结果</td><td><code>Ctrl</code>/<code>Shift</code> + 单击</td></tr>
+<tr><td>打开选中文件</td><td>双击 / 右键“打开”</td></tr>
+<tr><td>关闭窗口（驻留托盘）</td><td>窗口关闭按钮</td></tr>
+</table>
+<p><a href="#top">返回顶部</a></p>
+</body>
+</html>

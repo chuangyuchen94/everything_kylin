@@ -13,7 +13,8 @@
 - **预览面板**：右侧显示选中结果的名称/路径/大小/修改时间/来源；通过 `PREVIEW <path> <query>` 协议显示内容索引中命中位置附近的归一化文本摘要，并用黄色高亮当前查询的 `content:` 关键词（最多约 1600 字符）；未建立内容索引时给出提示；多选时显示已选数量；
 - 打开所在文件夹优先调用 `gdbus` 的 `org.freedesktop.FileManager1.ShowItems`，失败时退回 `xdg-open` 打开父目录；
 - 全局快捷键 `Ctrl+Alt+F` 显示并聚焦搜索框（X11 抓键）；
-- 系统托盘：点击显示主窗口，菜单提供“显示主窗口”“内容搜索覆盖范围…”“开机自动启动”“退出”；
+- 系统托盘：点击显示主窗口，菜单提供“显示主窗口”“配置向导…”“内容搜索覆盖范围…”“开机自动启动”“使用手册”“退出”；
+- **帮助（使用手册）**：菜单“帮助 → 使用手册”、托盘菜单“使用手册”或快捷键 `F1` 打开非模态帮助窗口；手册 HTML（`docs/user-manual.html`）通过 `resources.qrc` 内嵌到程序内，离线可用、不需要外部浏览器，目录支持内部锚点跳转，内容覆盖快速开始、安装/升级/回滚/卸载、界面说明、查询语法、内容搜索、配置与数据位置、CLI/HTTP 接口、常见问题和快捷键；
 - **内容搜索覆盖范围**：菜单/托盘“内容搜索覆盖范围…”读取守护进程状态，显示内容索引是否启用、覆盖目录、已索引类型、未索引类型（旧版 Office/WPS 等）、已索引/解析失败/跳过数量、配额占用、最近扫描错误和失败文件原因；未启用时给出 `[content]` 配置示例；
 - **保存的搜索（与 CLI 共享）**：菜单“保存的搜索”读取 `$XDG_CONFIG_HOME/kylin-search/saved.tsv`（默认 `~/.config/kylin-search/saved.tsv`，可用环境变量 `KSEARCH_SAVED_FILE` 覆盖）；点击已保存项填入并执行；“保存当前搜索…”把当前查询写入同一文件；新增“管理保存的搜索…”对话框，可执行、编辑查询、重命名、删除；
 - **维护菜单**：菜单“维护”子菜单提供“诊断状态…”（索引/快照/内容统计和警告，不显示路径/文件名）、“重置内容索引…”（确认后清空内容索引并重扫）、“打开配置目录”、“打开数据目录”；
@@ -34,7 +35,7 @@
   3. 可选启用内容搜索，选择内容目录和索引类型；
   4. 设置配额/解析参数，并勾选“登录时自动启动”和“创建应用菜单入口和图标”；
   完成后保存配置、执行附加选项，并自动启动守护进程和主界面。
-- `--self-test` / `--self-test-async` / `--self-test-launch` 无头模式：不进入事件循环，执行一次查询检查结果模型（分别测试同步查询、后台查询线程、自动拉起守护进程+后台查询），可选 `--screenshot` 保存界面截图。
+- `--self-test` / `--self-test-async` / `--self-test-launch` 无头模式：不进入事件循环，执行一次查询检查结果模型（分别测试同步查询、后台查询线程、自动拉起守护进程+后台查询），可选 `--screenshot` 保存界面截图；`--self-test-help` 检查内嵌使用手册能加载、目录锚点能跳转，并可用 `--screenshot` 保存帮助窗口截图。
 
 ## 已知限制
 
@@ -144,12 +145,13 @@ bash setup.sh
 
 - `src/main.cpp`：参数处理、自测模式和程序入口。
 - `src/daemonclient.{h,cpp}`：Unix socket 客户端，发送 `SEARCH` 并解析 `HIT` 结果。
-- `src/mainwindow.{h,cpp}`：主窗口、结果模型、筛选侧栏、历史、预览、文件操作、托盘、自启动、保存的搜索菜单、打开/定位。
+- `src/mainwindow.{h,cpp}`：主窗口、结果模型、筛选侧栏、历史、预览、文件操作、托盘、自启动、保存的搜索菜单、帮助对话框（`showHelp`）、打开/定位。
 - `src/hotkey.{h,cpp}`：X11 `XGrabKey` 全局快捷键。
+- `resources.qrc` + `docs/user-manual.html`：内嵌到程序内的中文使用手册（Qt 资源路径 `:/manual.html`）。
 - `docker/Dockerfile`：Qt5 构建镜像。
 - `src/configwizard.{h,cpp}`：配置向导对话框与 INI 读写。
 - `icons/kylin-search.svg`：应用图标。
 - `tests/smoke_gui_linux.sh`：无头冒烟测试。
 - `tests/autostart_launch_linux.sh`：守护进程自启安装、单实例锁、界面自动拉起和后台查询测试。
 - `tests/install_app_entry_linux.sh`：应用菜单入口/图标安装与卸载测试。
-- `tests/setup_install_linux.sh`：`setup.sh` 引导安装复制/校验测试。
+- `tests/setup_install_linux.sh`：`setup.sh` 引导安装、自动升级/回滚测试。

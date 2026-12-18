@@ -8,7 +8,13 @@
 | `ksearchctl` | 命令行客户端：搜索/JSON、内容检索、doctor 诊断、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
 | `ksearchgui` | Qt5 图形界面（筛选侧栏、历史、预览、文件操作、内容覆盖范围、保存的搜索） |
 
-详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`。
+详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`；界面内置使用手册（菜单“帮助 → 使用手册”、托盘“使用手册”或 `F1`），手册原文见 `docs/user-manual.html`（源文件 `phase2/gui/docs/user-manual.html`，通过 Qt 资源内嵌进 `ksearchgui`，离线可用）。
+
+## 使用手册 / 帮助功能（0.11.0）
+
+- **内置使用手册**：`phase2/gui/docs/user-manual.html` 通过 `resources.qrc` 编译进 `ksearchgui`，不依赖外部文件或浏览器；覆盖快速开始、安装/升级/回滚/卸载、界面说明、查询语法、内容搜索、配置与数据位置、CLI/HTTP 接口、FAQ、隐私边界和快捷键；
+- **打开方式**：主窗口菜单“帮助 → 使用手册”、托盘右键菜单“使用手册”，或快捷键 `F1`；以非模态对话框打开，可同时对照手册操作主窗口，目录支持内部锚点跳转；
+- **配套文档**：发布包 `docs/user-manual.html` 与源码 `phase2/gui/docs/user-manual.html` 同步，便于在未启动界面时直接用浏览器查看。
 
 ## 第二梯队内容搜索增强（0.10.0）
 
@@ -136,9 +142,9 @@ bash tests/setup_install_linux.sh      # 引导安装脚本复制与校验
 ## 已知边界
 
 - 复杂表达式（布尔/通配符/过滤器）会扫描全部条目，简单单词走索引快速路径；结果同时有文件和目录时交替合并显示，可用 `type:file` / `type:dir` 限定；
-- 没有预览面板、筛选侧栏和历史记录；已有基于共享文件的“保存的搜索”；排序时最多对每类 50,000 个候选排序；
+- 界面提供预览面板、筛选侧栏、最近搜索历史与基于共享文件的“保存的搜索”；列头排序只对当前已加载结果排序，全局排序用查询语法 `sort:`/`order:`，排序时最多对每类 50,000 个候选排序；
 - HTTP 接口只读且无 TLS；ETP 未实现，替代接口为 CLI JSON / 回环 HTTP JSON / EFU；
-- 内容搜索只覆盖配置的 `[content] dir`，不做 OCR、旧版二进制 Office（doc/xls/ppt）和 WPS 私有格式；超大文档只索引前 512 KiB/100,000 个 token；解析失败记录需文件变化或重建内容索引后才会重试；
+- 内容搜索只覆盖配置的 `[content] dir`，不做 OCR、旧版二进制 Office（doc/xls/ppt）和 WPS 私有格式；超大文档只索引前 512 KiB/100,000 个 token；解析失败的文件可在修复后用 `ksearchctl content-retry <路径>` 单独重试，或变化/重建内容索引后自动重试；
 - 目录结果不带大小/修改时间；
 - 界面只有一个后台查询线程，在途复杂查询不能强制取消；
 - 停机期间原地修改文件内容、不改文件名的情况，目录对账发现不了（运行期间由 inotify 覆盖）；
@@ -151,8 +157,8 @@ bash tests/setup_install_linux.sh      # 引导安装脚本复制与校验
 kylin-search-p5/
 ├── ksearchd / ksearchctl / ksearchgui
 ├── README.md
-├── docs/{ksearchd.md, ksearchgui.md}
-├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, phase6_second_tier_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── docs/{ksearchd.md, ksearchgui.md, user-manual.html}
+├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, phase6_second_tier_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh, install_app_entry_linux.sh, setup_install_linux.sh}
 ├── scripts/phase5/{stress_test.py, README.md}   # 压测/浸泡脚本
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
