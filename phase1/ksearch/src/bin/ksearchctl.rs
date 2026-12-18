@@ -2,6 +2,7 @@
 mod platform {
     use ksearch::api;
     use ksearch::config::{parse_config, serialize_config, FileConfig};
+    use ksearch::content::ContentMatch;
     use ksearch::engine::QueryHit;
     use ksearch::efu::{self, EfuEntry};
     use ksearch::protocol::{hex_decode, hex_encode, one_line};
@@ -36,6 +37,11 @@ EFU 文件列表:
   ksearchctl export-efu <输出文件>
   ksearchctl unimport-efu <名称>
 
+内容搜索（需在配置 [content] 中启用）:
+  ksearchctl content [--limit 50] <关键词或短语...>
+  ksearchctl content-status
+  ksearchctl content-reindex
+
 保存的搜索（与界面共享 ~/.config/kylin-search/saved.tsv）:
   ksearchctl saved list
   ksearchctl saved add <名称> <查询...>
@@ -53,7 +59,7 @@ EFU 文件列表:
   --saved-file <文件>  覆盖保存的搜索文件路径
 
 查询语法：空格 AND、| OR、! NOT、引号、通配符 * ?、ext: type: size: dm: path:
-regex: sort: order:；详情见 README。
+regex: content: sort: order:；详情见 README。
 ";
 
     struct Context {
@@ -447,6 +453,162 @@ regex: sort: order:；详情见 README。
                 ReqErr::Daemon(reply.first),
             ))
         }
+    }
+
+    fn handle_content(ctx: &Context, args: &[String]) -> Result<i32, String> {
+        let mut limit_text = "50".to_string();
+        let mut parts: Vec<String> = Vec::new();
+        let mut index = 0usize;
+        while index < args.len() {
+            let argument = &args[index];
+            if argument == "--limit" {
+                limit_text = args
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--limit 后面缺少值".to_string())?;
+                index += 2;
+            } else if let Some(value) = argument.strip_prefix("--limit=") {
+                limit_text = value.to_string();
+                index += 1;
+            } else if argument.starts_with("--") {
+                return Err(format!("未知参数 {}", argument));
+            } else {
+                parts.push(argument.clone());
+                index += 1;
+            }
+        }
+        if parts.is_empty() {
+            return Err("content 需要关键词或短语".to_string());
+        }
+        let limit: usize = limit_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("--limit 数值无效: {}", limit_text))?;
+        if limit == 0 || limit > 100_000 {
+            return Err("limit 取值范围为 1..100000".to_string());
+        }
+        let query = parts.join(" ");
+        let socket = socket_path(ctx)?;
+        let request = format!("CONTENT {} {}", limit, hex_encode(query.as_bytes()));
+        let started = Instant::now();
+        let mut reply = match send_request(&socket, &request) {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "content", error)),
+        };
+        let declared = match parse_declared_count(&reply.first) {
+            Ok(value) => value,
+            Err(error) => {
+                return Ok(report_request_error(
+                    ctx,
+                    "content",
+                    ReqErr::Local(error),
+                ))
+            }
+        };
+        let mut hits: Vec<ContentMatch> = Vec::new();
+        loop {
+            let mut line = String::new();
+            let count = reply
+                .reader
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("响应在 END 之前中断".to_string());
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line == "END" {
+                break;
+            }
+            if !line.starts_with("CHIT ") {
+                continue;
+            }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() != 7 {
+                continue;
+            }
+            let size: u64 = fields[1].parse().unwrap_or(0);
+            let mtime_ns: i64 = fields[2].parse().unwrap_or(0);
+            let ext = fields[3].to_string();
+            let truncated = fields[4] == "1";
+            let path = match hex_decode(fields[5]) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let snippet = match hex_decode(fields[6]) {
+                Ok(value) => String::from_utf8_lossy(&value).into_owned(),
+                Err(_) => continue,
+            };
+            hits.push(ContentMatch {
+                path,
+                size,
+                mtime_ns,
+                ext,
+                snippet,
+                truncated,
+            });
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if ctx.json {
+            println!(
+                "{}",
+                api::content_search_json(&query, limit, elapsed_ms, &hits)
+            );
+        } else {
+            for hit in &hits {
+                let path = String::from_utf8_lossy(&hit.path);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    escape_for_terminal(&path),
+                    hit.size,
+                    hit.mtime_ns,
+                    hit.ext,
+                    escape_for_terminal(&hit.snippet)
+                );
+            }
+            eprintln!("共 {} 条内容命中", declared);
+        }
+        Ok(if hits.len() == declared { 0 } else { 1 })
+    }
+
+    fn handle_content_status(ctx: &Context) -> Result<i32, String> {
+        let socket = socket_path(ctx)?;
+        let mut reply = match send_request(&socket, "CONTENT_STATUS") {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "content-status", error)),
+        };
+        if reply.first != "OK" {
+            return Ok(report_request_error(
+                ctx,
+                "content-status",
+                ReqErr::Local(format!("无法解析守护进程响应: {}", one_line(&reply.first))),
+            ));
+        }
+        let lines = read_until_end(&mut reply.reader)?;
+        if ctx.json {
+            println!("{}", api::status_lines_to_json_as(&lines, "content-status"));
+        } else {
+            for line in &lines {
+                println!("{}", line);
+            }
+        }
+        Ok(0)
+    }
+
+    fn handle_content_reindex(ctx: &Context) -> Result<i32, String> {
+        let socket = socket_path(ctx)?;
+        let reply = match send_request(&socket, "CONTENT_REINDEX") {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "content-reindex", error)),
+        };
+        if ctx.json {
+            println!(
+                "{}",
+                api::simple_ok_json("content-reindex", &reply.first)
+            );
+        } else {
+            println!("{}", reply.first);
+        }
+        Ok(0)
     }
 
     fn handle_version(ctx: &Context) -> Result<i32, String> {
@@ -1208,6 +1370,19 @@ regex: sort: order:；详情见 README。
                 handle_simple(&ctx, command)
             }
             "version" => handle_version(&ctx),
+            "content" => handle_content(&ctx, command_args),
+            "content-status" => {
+                if !command_args.is_empty() {
+                    return Err("content-status 不接受参数".to_string());
+                }
+                handle_content_status(&ctx)
+            }
+            "content-reindex" => {
+                if !command_args.is_empty() {
+                    return Err("content-reindex 不接受参数".to_string());
+                }
+                handle_content_reindex(&ctx)
+            }
             "lists" => {
                 if !command_args.is_empty() {
                     return Err("lists 不接受参数".to_string());

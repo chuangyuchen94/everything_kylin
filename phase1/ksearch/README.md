@@ -1,10 +1,10 @@
-# ksearchd：文件搜索守护进程（阶段 3）
+# ksearchd：文件搜索守护进程（阶段 4）
 
-每用户运行的 `ksearchd` 守护进程 + `ksearchctl` 客户端。在阶段 1/2 功能之上，阶段 3（v0.4.0）增加了：
+每用户运行的 `ksearchd` 守护进程 + `ksearchctl` 客户端。阶段 4 在阶段 1~3 之上增加了选择性**内容搜索**：独立解析 worker 进程、中文二元组/拉丁词位置倒排、解析错误与配额记录、内容覆盖范围提示。阶段 3（v0.4.0）已有的能力保持兼容：
 
-- **CLI 稳定 JSON 契约**：`ksearchctl --json ...`（`schema_version=1`），覆盖搜索、状态、索引控制、EFU、保存搜索和目录管理；
+- **CLI 稳定 JSON 契约**：`ksearchctl --json ...`（`schema_version=1`），覆盖搜索、状态、索引控制、EFU、保存搜索、内容检索和目录管理；
 - **HTTP JSON 接口**：默认关闭，只监听回环地址；非回环必须显式 `--http-allow-remote` 并提供 Bearer 令牌；
-- **暂停/恢复/刷新**：`pause`、`resume`、同步的目录对账 `refresh`；
+- **暂停/恢复/刷新**：`pause`、`resume`、同步的目录对账 `refresh`（同时触发异步内容重扫）；
 - **EFU 导入导出**：导入的列表作为独立的非扫描索引并持久化到数据目录，可搜索、可卸载、可导出；
 - **保存的搜索（收藏/筛选器）**：CLI 与界面共享 `~/.config/kylin-search/saved.tsv`；
 - **索引目录管理**：`roots list/add/remove` 查看运行时根目录、编辑配置文件；
@@ -30,6 +30,7 @@
 | `path:项目` | 相对 root 的路径包含“项目” |
 | `regex:"^报告.*\.pdf$"` | 文件名匹配正则（默认区分大小写，可写 `(?i)`；含 `| ! ( )` 或空格时请加双引号） |
 | `sort:size order:desc` | 排序字段 name/path/size/dm/type，顺序 asc/desc（默认 asc）；不写 `sort:` 时文件和目录交替按路径给出 |
+| `content:预算`、`content:"annual report"` | 内容索引过滤：文件正文包含关键词/短语（需启用 `[content]`；中文按相邻二元组、拉丁文字按词，短语按位置连续验证） |
 
 说明：
 
@@ -87,6 +88,67 @@ path = /data/work
 - `ksearchd <原有参数> --install-autostart`：把当前可执行文件路径和原有参数（如 `--config`）写入用户级 `~/.config/autostart/ksearchd.desktop`，登录后自动在后台启动守护进程；不会写系统目录，不需要 root；
 - `ksearchd --uninstall-autostart`：删除该自启动项；
 - 守护进程启动时会在数据目录对 `ksearchd.lock` 加 `flock` 排他锁；同一个数据目录不能同时运行或启动两个守护进程，第二个会立即报错退出。界面自动拉起、用户级自启和手动启动同时发生时，由这把锁保证只有一个进程真正建索引。
+
+## 内容搜索（阶段 4）
+
+内容搜索是独立子系统，默认关闭；不启用时没有内容线程、没有 worker、不会创建 `data_dir/content/`（零额外占用）。
+
+### 配置
+
+```ini
+[content]
+enabled = true
+dir = ~/Documents
+dir = /data/work/docs
+max_file_size = 10485760
+max_index_bytes = 268435456
+parse_timeout_secs = 10
+scan_interval_secs = 60
+worker_memory_mb = 256
+types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf
+```
+
+- `dir` 可重复；启动时必须存在，会 canonicalize；内容目录建议位于普通 `[root]` 内，这样 `content:` 筛选可以和文件名搜索自然合并（不在 root 内时启动会警告，仍可用 `content` 命令单独查询内容索引）；
+- `types` 不写时默认支持上表全部类型；写未知/首期不支持类型会在启动时报错；
+- `max_file_size` 是单文件大小上限（默认 10 MiB）；`max_index_bytes` 是内容索引配额（默认 256 MiB，0 表示不限制，超配额的文件记为跳过）；`scan_interval_secs` 为 0 时只在启动和手动 `content-reindex`/`refresh` 时扫描；
+- 内容索引持久化在 `<data_dir>/content/index.bin`（原子写入），重启自动加载；文件大小或 mtime 不变不会重复解析。
+
+### 支持矩阵
+
+| 类型 | 支持情况 |
+|---|---|
+| 纯文本 `txt/md/markdown/log/csv/json/xml` | UTF-8（含 BOM）、UTF-16 LE/BE（BOM 或无 BOM 启发式）、GB18030/GBK 自动识别 |
+| `html/htm` | 去标签、解码常见实体、跳过 script/style/注释 |
+| Office Open XML `docx/xlsx/pptx` | ZIP + XML 文本提取（docx 正文/页眉页脚/脚注尾注，xlsx 共享字符串与工作表，pptx 幻灯片/备注页） |
+| ODF `odt/ods/odp` | 提取 `content.xml` 文本 |
+| `pdf` | 通过 `pdf-extract` 提取文本（支持带 ToUnicode CMap 的中文 PDF；扫描件/纯图片 PDF 无文本，不做 OCR） |
+| 旧版 Office `.doc/.xls/.ppt`、WPS `.wps/.et/.dps`、宏格式 | **不承诺、不索引**；状态和界面覆盖范围里会列出 |
+
+限制：单文件提取文本最多 4 MiB；每个文档保存的归一化文本最多 512 KiB、倒排位置最多 100,000 个（超出标记 `truncated`，只索引前部）；解析失败/超配额/超大小的原因会记录，文件不变时下次扫描不重复解析（记录原始原因供排查）；文件变化后会重试。
+
+### 检索语义与入口
+
+```bash
+ksearchctl content 预算 --limit 20
+ksearchctl content "annual report" --limit 20
+ksearchctl --json content 预算
+ksearchctl search 'content:预算 ext:pdf'
+ksearchctl search 'content:"annual report" type:file'
+ksearchctl content-status [--json]
+ksearchctl content-reindex
+```
+
+- 中文连续片段切成二元组（如“年度预算报告” → 年度/度预/预算/算报/报告），拉丁/数字连续片段切成小写词；查询按词/二元组顺序与位置连续性验证短语；单字中文查询对已保存的归一化文本做回退扫描；
+- 归一化使用 NFKC + Unicode 小写；保存的归一化文本用于生成摘要 snippet（JSON 结果含 `snippet` 和 `truncated`）；
+- `content:` 过滤器可和文件名/扩展名/大小/布尔表达式组合；`ksearchctl content`/`/v1/content` 直接返回内容命中路径、扩展名、大小、修改时间和摘要；
+- 内容搜索 HTTP：`GET /v1/content?q=<关键词>&limit=50`、`GET /v1/content/status`；`/v1/status` 和 CLI status 里有 `content_enabled`、`content_scanning`、`content_indexed`、`content_errors`、`content_skipped`、`content_used_bytes`、`content_quota_bytes`、`content_types`、`content_unsupported_types`、`content_dir[i].path`、`content_error[i].path/reason`、`content_skip[i].path/reason` 等字段；JSON 聚合为 `content_dirs`、`content_error_details`、`content_skip_details`。
+
+### 独立解析进程与故障隔离
+
+- 解析在独立的 `ksearchd --content-worker` 子进程中执行（父进程通过管道发送 `EXTRACT <扩展名> <hex路径>`），子进程通过 `pre_exec` 设置 `RLIMIT_AS`（`worker_memory_mb`）和 `RLIMIT_CPU`；父进程按 `parse_timeout_secs` 设置超时；
+- 超时、崩溃或异常退出时父进程会杀掉并回收 worker，把当前文件记录为解析失败并继续扫描；下一次解析自动重启 worker，守护进程不受影响（可用 `ksearchctl content-reindex` 重试变化过的文件）；
+- 解析错误原因和跳过原因持久化在内容索引中，状态/JSON/界面“内容搜索覆盖范围…”可见；
+- `pause` 会暂停内容扫描，`resume` 恢复；`refresh` 在完成目录对账后同时触发异步内容重扫。
 
 ## 自动化接口（阶段 3）
 
@@ -184,27 +246,29 @@ ksearchctl unimport-efu 项目清单
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；
 - 覆盖层不落盘，异常退出后靠“快照 + 启动对账”恢复；
 - watch 添加失败只记日志，不会在之后的 REINDEX 中自动补挂；
-- 没有内容全文搜索（阶段 4）；复杂查询一次性扫描，没有并行化；
+- 内容搜索只解析配置的 `[content]` 目录和已支持类型（见支持矩阵）；旧版 Office/WPS 和 OCR 不支持；`content:` 过滤会扫描文件名索引候选并查内容命中集合；复杂查询一次性扫描，没有并行化；
 - 目录大小/修改时间未存储，界面显示为“目录”和“-”；基础快照导出的目录没有时间字段；
+- 内容索引为单解析 worker（串行解析），超大文档只索引前 512 KiB/100,000 个 token；解析失败记录需文件变化或删除内容索引后才会重试；
 - HTTP 只读，不提供修改类操作；没有 HTTPS/TLS，非回环绑定必须自行确认网络边界；保存的搜索不自动同步（同一用户同一机器共享文件）；
 - roots 编辑不自动重启守护进程；配置文件重写不保留注释；
 - 导入列表保存在内存，超大 EFU（数百万行）启动时重新解析会占用相应时间和内存。
 
 ## 协议和客户端
 
-Unix socket 行协议（`protocol=1`，`ksearchd` 0.4.0）：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.5.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
 - `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；
 - `STATUS`：key=value 行，阶段 3 新增 `paused`、`reconcile_count`、`protocol`、`daemon_version`、`http_*`、`list_count`、`list[i].*`；
 - `PAUSE`、`RESUME`、`REFRESH`、`REINDEX`、`VERSION`、`PING`、`SHUTDOWN`；
+- `CONTENT <limit> <hex-query>`（`OK <n>` + `CHIT <size> <mtime_ns> <ext> <truncated 0|1> <hex-path> <hex-snippet>` + `END`）、`CONTENT_STATUS`、`CONTENT_REINDEX`；
 - `LISTS`、`IMPORT <hex-name> <hex-path>`、`UNIMPORT <hex-name>`、`EXPORT`（`OK <n>` + `ENTRY <file|dir> <size> <mtime_ns> <created_ns> <attrs> <hex-path>` + `END`）。
 
 socket 权限 0600；路径和查询文本用十六进制编码。
 
 ## 构建与测试
 
-需要 Rust 1.63 及以上，依赖 `regex` 和 `unicode-normalization`（见 `Cargo.toml` / `Cargo.lock`）。
+需要 Rust 1.88 及以上（依赖 `encoding_rs`、`zip`、`pdf-extract` 等，见 `Cargo.toml` / `Cargo.lock`）；`Cargo.lock` 为 v4 格式，请使用较新的稳定版 Cargo。
 
 ```bash
 cd source
@@ -220,6 +284,7 @@ bash tests/snapshot_reconcile_linux.sh    # 快照复用 + 目录对账回归
 bash tests/query_search_linux.sh          # 查询语法、目录结果、Unicode、动态目录
 bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclude、快照匹配
 bash tests/phase3_api_linux.sh            # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
+bash tests/phase4_content_linux.sh        # 内容扫描/解析、短语检索、content:、worker 隔离、配额
 ```
 
 ## 麒麟上的用法
@@ -243,12 +308,14 @@ bash tests/phase3_api_linux.sh            # JSON 契约、HTTP、暂停/刷新�
 - `src/index.rs`：分段索引引擎（Unicode 折叠、mmap 查询、目录/文件枚举）。
 - `src/query.rs`：查询解析与求值。
 - `src/dirstate.rs`：目录时间状态文件。
-- `src/engine.rs`：基础快照 + 覆盖层 + 导入列表、`search`、目录对账、后台重建、EFU 导出视图。
+- `src/engine.rs`：基础快照 + 覆盖层 + 导入列表、`search`、目录对账、后台重建、EFU 导出视图、内容过滤求值。
 - `src/inotify.rs`：inotify 监听、目录对账驱动、暂停/刷新处理。
+- `src/content.rs`：内容配置、归一化、中文二元组/拉丁词位置倒排、短语搜索、持久化、独立 worker 管理与故障隔离。
+- `src/content_extract.rs`：TXT/HTML/OOXML/ODF/PDF 文本提取与编码识别。
 - `src/protocol.rs`：十六进制与单行消息。
 - `src/efu.rs`：Everything EFU 解析/写出与 FILETIME 转换。
 - `src/api.rs`：JSON 契约版本、转义、搜索/状态/列表 JSON 构造。
 - `src/http.rs`：HTTP 请求解析、URL 解码与响应构造。
 - `src/saved.rs`：保存的搜索文件读写。
 - `src/bin/ksearchd.rs`、`src/bin/ksearchctl.rs`：守护进程与客户端。
-- `tests/*.sh`：五套守护进程端到端回归测试；界面测试在 `phase2/gui/tests/`。
+- `tests/*.sh`：六套守护进程端到端回归测试；界面测试在 `phase2/gui/tests/`。

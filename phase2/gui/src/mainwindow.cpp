@@ -20,6 +20,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
@@ -273,6 +274,7 @@ void MainWindow::buildUi()
         "空格=同时满足，|=或者，!=排除，\"短语\"，通配符 * ?\n"
         "过滤：ext:pdf,docx  type:file,dir  size:>10m  dm:>=2026-01-01  path:work\n"
         "正则：regex:\"^报告.*\\\\.pdf$\"（含 | ! ( ) 或空格时请加双引号）\n"
+        "内容：content:预算  或  content:\"年度 总结\"（需在配置 [content] 中启用内容索引）\n"
         "排序：sort:name|path|size|dm|type  order:asc|desc"));
     m_search->setClearButtonEnabled(true);
     m_search->setStyleSheet(QStringLiteral("QLineEdit { padding: 8px 10px; font-size: 16px; }"));
@@ -354,6 +356,9 @@ void MainWindow::buildMenus()
     m_autostartAction->setChecked(autostartEnabled());
     connect(m_autostartAction, &QAction::triggered, this, &MainWindow::toggleAutostart);
 
+    m_contentCoverageAction = new QAction(QStringLiteral("内容搜索覆盖范围…"), this);
+    connect(m_contentCoverageAction, &QAction::triggered, this, &MainWindow::showContentCoverage);
+
     m_quitAction = new QAction(QStringLiteral("退出"), this);
     connect(m_quitAction, &QAction::triggered, this, &MainWindow::quitApplication);
 
@@ -362,10 +367,105 @@ void MainWindow::buildMenus()
     connect(m_savedMenu, &QMenu::aboutToShow, this, [this]() { populateSavedMenu(); });
     populateSavedMenu();
     buttonMenu->addSeparator();
+    buttonMenu->addAction(m_contentCoverageAction);
     buttonMenu->addAction(m_autostartAction);
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_quitAction);
     m_menuButton->setMenu(buttonMenu);
+}
+
+void MainWindow::showContentCoverage()
+{
+    QStringList lines;
+    QString error;
+    if (!m_client->status(&lines, &error)) {
+        QMessageBox::warning(this, QStringLiteral("内容搜索覆盖范围"),
+                             QStringLiteral("无法读取守护进程状态：%1").arg(error));
+        return;
+    }
+    QMap<QString, QString> values;
+    QMap<int, QString> contentDirs;
+    QMap<int, QString> errorPaths;
+    QMap<int, QString> errorReasons;
+    for (const QString &line : lines) {
+        const int separator = line.indexOf(QLatin1Char('='));
+        if (separator <= 0) {
+            continue;
+        }
+        const QString key = line.left(separator);
+        const QString value = line.mid(separator + 1);
+        if (key.startsWith(QStringLiteral("content_dir[")) && key.endsWith(QStringLiteral("].path"))) {
+            const QString middle = key.mid(QStringLiteral("content_dir[").size());
+            const int close = middle.indexOf(QLatin1Char(']'));
+            bool ok = false;
+            const int index = middle.left(close).toInt(&ok);
+            if (ok) {
+                contentDirs.insert(index, value);
+            }
+            continue;
+        }
+        if (key.startsWith(QStringLiteral("content_error["))) {
+            const QString middle = key.mid(QStringLiteral("content_error[").size());
+            const int close = middle.indexOf(QLatin1Char(']'));
+            bool ok = false;
+            const int index = middle.left(close).toInt(&ok);
+            if (ok) {
+                if (key.endsWith(QStringLiteral("].path"))) {
+                    errorPaths.insert(index, value);
+                } else if (key.endsWith(QStringLiteral("].reason"))) {
+                    errorReasons.insert(index, value);
+                }
+            }
+            continue;
+        }
+        values.insert(key, value);
+    }
+    QString text;
+    if (values.value(QStringLiteral("content_enabled")) != QStringLiteral("true")) {
+        text = QStringLiteral("内容搜索未启用。\n\n"
+                              "在 ~/.config/kylin-search/config.ini 中添加后重启 ksearchd：\n\n"
+                              "[content]\n"
+                              "enabled = true\n"
+                              "dir = ~/文档\n\n"
+                              "启用后可用搜索框语法 content:关键词 或 content:\"短语\"。");
+    } else {
+        text += QStringLiteral("状态：%1\n")
+                    .arg(values.value(QStringLiteral("content_scanning")) == QStringLiteral("true")
+                             ? QStringLiteral("正在扫描")
+                             : QStringLiteral("空闲"));
+        text += QStringLiteral("已索引文档：%1（解析失败：%2，跳过：%3）\n")
+                    .arg(values.value(QStringLiteral("content_indexed"), QStringLiteral("0")))
+                    .arg(values.value(QStringLiteral("content_errors"), QStringLiteral("0")))
+                    .arg(values.value(QStringLiteral("content_skipped"), QStringLiteral("0")));
+        text += QStringLiteral("已索引类型：%1\n")
+                    .arg(values.value(QStringLiteral("content_types")));
+        text += QStringLiteral("未索引类型（首期不支持）：%1\n")
+                    .arg(values.value(QStringLiteral("content_unsupported_types")));
+        text += QStringLiteral("配额占用：%1 / %2 字节\n")
+                    .arg(values.value(QStringLiteral("content_used_bytes"), QStringLiteral("0")))
+                    .arg(values.value(QStringLiteral("content_quota_bytes"), QStringLiteral("0")));
+        text += QStringLiteral("覆盖目录：\n");
+        if (contentDirs.isEmpty()) {
+            text += QStringLiteral("  （无）\n");
+        } else {
+            for (auto it = contentDirs.constBegin(); it != contentDirs.constEnd(); ++it) {
+                text += QStringLiteral("  %1\n").arg(it.value());
+            }
+        }
+        if (!errorPaths.isEmpty()) {
+            text += QStringLiteral("最近解析失败：\n");
+            for (auto it = errorPaths.constBegin(); it != errorPaths.constEnd(); ++it) {
+                text += QStringLiteral("  %1：%2\n")
+                            .arg(it.value(), errorReasons.value(it.key()));
+            }
+        }
+        const QString lastError = values.value(QStringLiteral("content_last_error"));
+        if (!lastError.isEmpty()) {
+            text += QStringLiteral("最近扫描错误：%1\n").arg(lastError);
+        }
+        text += QStringLiteral("\n搜索框语法：content:关键词 或 content:\"短语\"");
+    }
+    QMessageBox::information(this, QStringLiteral("内容搜索覆盖范围"), text);
 }
 
 void MainWindow::populateSavedMenu()
@@ -447,6 +547,7 @@ void MainWindow::setupTray()
     auto *menu = new QMenu(this);
     menu->addAction(m_showAction);
     menu->addSeparator();
+    menu->addAction(m_contentCoverageAction);
     menu->addAction(m_autostartAction);
     menu->addAction(m_quitAction);
     m_tray->setContextMenu(menu);

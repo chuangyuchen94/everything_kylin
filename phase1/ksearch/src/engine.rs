@@ -1,3 +1,4 @@
+use crate::content::{ContentIndex, ContentService};
 use crate::dirstate::{build_dir_state, load_dir_state, times_from_metadata, DirTimes};
 use crate::efu::{EfuEntry, ATTR_ARCHIVE, ATTR_DIRECTORY};
 use crate::index::{
@@ -655,6 +656,17 @@ impl Engine {
         limit: usize,
         threads: usize,
     ) -> Result<Vec<QueryHit>, String> {
+        self.search_with_content(query_text, limit, threads, None)
+    }
+
+    /// 带内容索引的查询入口；`content:` 过滤器通过内容索引匹配候选文件。
+    pub fn search_with_content(
+        &self,
+        query_text: &str,
+        limit: usize,
+        threads: usize,
+        content: Option<&ContentIndex>,
+    ) -> Result<Vec<QueryHit>, String> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -668,9 +680,18 @@ impl Engine {
         } else {
             limit
         };
+        let content_sets: HashMap<String, HashSet<Vec<u8>>> = match content {
+            Some(index) => prepared
+                .content_queries()
+                .iter()
+                .map(|query| (query.clone(), index.search_paths(query)))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let has_content = prepared.has_content();
         let (file_hits, dir_hits) = match query::simple_literal(prepared.expr()) {
-            Some(literal) => self.search_simple_hits(literal, cap, threads),
-            None => self.search_scan_hits(&prepared, cap),
+            Some(literal) if !has_content => self.search_simple_hits(literal, cap, threads),
+            _ => self.search_scan_hits(&prepared, cap, &content_sets),
         };
         Ok(finalize_hits(file_hits, dir_hits, limit, sort, descending))
     }
@@ -796,9 +817,11 @@ impl Engine {
         &self,
         prepared: &query::PreparedQuery,
         limit: usize,
+        content_sets: &HashMap<String, HashSet<Vec<u8>>>,
     ) -> (Vec<QueryHit>, Vec<QueryHit>) {
         let expr = prepared.expr();
         let (want_files, want_dirs) = query::possible_kinds(expr);
+        let has_content = !content_sets.is_empty();
         let mut file_hits: Vec<QueryHit> = Vec::new();
         let mut dir_hits: Vec<QueryHit> = Vec::new();
 
@@ -813,7 +836,40 @@ impl Engine {
                     if file_hits.len() - start >= limit {
                         return false;
                     }
-                    if prepared.evaluate(entry.name, entry.parent_path, false, entry.size, entry.mtime_ns) {
+                    if has_content {
+                        let relative = join_child(entry.parent_path, entry.name);
+                        let absolute = Self::absolute_in_root(root, &relative);
+                        let matcher = |query: &str| {
+                            content_sets
+                                .get(query)
+                                .map(|set| set.contains(&absolute))
+                                .unwrap_or(false)
+                        };
+                        if prepared.evaluate_with_content(
+                            entry.name,
+                            entry.parent_path,
+                            false,
+                            entry.size,
+                            entry.mtime_ns,
+                            &matcher,
+                        ) && !self.overlay.shadows(&absolute)
+                        {
+                            file_hits.push(QueryHit {
+                                path: absolute,
+                                size: entry.size,
+                                mtime_ns: entry.mtime_ns,
+                                from_delta: false,
+                                from_list: false,
+                                is_dir: false,
+                            });
+                        }
+                    } else if prepared.evaluate(
+                        entry.name,
+                        entry.parent_path,
+                        false,
+                        entry.size,
+                        entry.mtime_ns,
+                    ) {
                         let relative = join_child(entry.parent_path, entry.name);
                         let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
@@ -836,7 +892,34 @@ impl Engine {
                     if dir_hits.len() - start >= limit {
                         return false;
                     }
-                    if prepared.evaluate(entry.name, entry.parent_path, true, 0, 0) {
+                    if has_content {
+                        let relative = join_child(entry.parent_path, entry.name);
+                        let absolute = Self::absolute_in_root(root, &relative);
+                        let matcher = |query: &str| {
+                            content_sets
+                                .get(query)
+                                .map(|set| set.contains(&absolute))
+                                .unwrap_or(false)
+                        };
+                        if prepared.evaluate_with_content(
+                            entry.name,
+                            entry.parent_path,
+                            true,
+                            0,
+                            0,
+                            &matcher,
+                        ) && !self.overlay.shadows(&absolute)
+                        {
+                            dir_hits.push(QueryHit {
+                                path: absolute,
+                                size: 0,
+                                mtime_ns: 0,
+                                from_delta: false,
+                                from_list: false,
+                                is_dir: true,
+                            });
+                        }
+                    } else if prepared.evaluate(entry.name, entry.parent_path, true, 0, 0) {
                         let relative = join_child(entry.parent_path, entry.name);
                         let absolute = Self::absolute_in_root(root, &relative);
                         if !self.overlay.shadows(&absolute) {
@@ -871,7 +954,18 @@ impl Engine {
                 continue;
             }
             if let Some((parent, name)) = split_parent_name(path) {
-                if prepared.evaluate(name, parent, is_dir, meta.size, meta.mtime_ns) {
+                let matched = if has_content {
+                    let matcher = |query: &str| {
+                        content_sets
+                            .get(query)
+                            .map(|set| set.contains(path))
+                            .unwrap_or(false)
+                    };
+                    prepared.evaluate_with_content(name, parent, is_dir, meta.size, meta.mtime_ns, &matcher)
+                } else {
+                    prepared.evaluate(name, parent, is_dir, meta.size, meta.mtime_ns)
+                };
+                if matched {
                     let hit = QueryHit {
                         path: path.clone(),
                         size: meta.size,
@@ -904,7 +998,25 @@ impl Engine {
                 }
                 let name = display_name_component(&entry.path);
                 let parent = display_parent_component(&entry.path);
-                if prepared.evaluate(name, parent, entry.is_dir, entry.size, entry.mtime_ns) {
+                let matched = if has_content {
+                    let matcher = |query: &str| {
+                        content_sets
+                            .get(query)
+                            .map(|set| set.contains(&entry.path))
+                            .unwrap_or(false)
+                    };
+                    prepared.evaluate_with_content(
+                        name,
+                        parent,
+                        entry.is_dir,
+                        entry.size,
+                        entry.mtime_ns,
+                        &matcher,
+                    )
+                } else {
+                    prepared.evaluate(name, parent, entry.is_dir, entry.size, entry.mtime_ns)
+                };
+                if matched {
                     let hit = QueryHit {
                         path: entry.path.clone(),
                         size: entry.size,
@@ -1244,6 +1356,8 @@ pub struct Shared {
     pub http_bind: Option<String>,
     pub http_token_required: bool,
     pub http_allow_remote: bool,
+    pub content: Option<Arc<ContentService>>,
+    pub socket_path: PathBuf,
     pub started: Instant,
 }
 
@@ -1887,6 +2001,51 @@ mod tests {
             .map(|hit| String::from_utf8_lossy(file_name_component(&hit.path)).into_owned())
             .collect();
         assert_eq!(names, vec!["notes.txt", "Report2024.pdf", "report2025.docx"]);
+
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn content_filter_integration_with_content_index() {
+        let temp = temp_dir("content-filter");
+        let root = temp.join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        make_file(&root.join("a.txt"), b"budget");
+        make_file(&root.join("b.txt"), b"other");
+        let data = temp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let snapshot = build_snapshot(&root, &data, 1, 100000, &[]).unwrap();
+        let engine = Engine::new(snapshot.roots);
+        let root_bytes = normalize_root_bytes(&root);
+        let path_a = join_child(&root_bytes, b"a.txt");
+        let mut content = ContentIndex::new();
+        content.upsert_indexed(
+            path_a.clone(),
+            6,
+            1,
+            "txt".to_string(),
+            crate::content::normalize_text("年度预算报告 annual report"),
+            false,
+        );
+
+        let hits = engine
+            .search_with_content("content:预算 ext:txt", 10, 1, Some(&content))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, path_a);
+        let hits = engine
+            .search_with_content("content:\"annual report\"", 10, 1, Some(&content))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(engine
+            .search_with_content("content:预算", 10, 1, None)
+            .unwrap()
+            .is_empty());
+        assert!(engine.search("content:预算", 10, 1).unwrap().is_empty());
+        let combined = engine
+            .search_with_content("content:预算 a.txt", 10, 1, Some(&content))
+            .unwrap();
+        assert_eq!(combined.len(), 1);
 
         fs::remove_dir_all(&temp).unwrap();
     }

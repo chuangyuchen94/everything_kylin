@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QMetaType>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 struct SearchResult {
@@ -27,6 +28,8 @@ public:
                 int threads,
                 QVector<SearchResult> *results,
                 QString *error) const;
+
+    bool status(QStringList *lines, QString *error) const;
 
     static QByteArray hexEncode(const QByteArray &bytes);
     static QByteArray hexDecode(const QByteArray &text, bool *ok);

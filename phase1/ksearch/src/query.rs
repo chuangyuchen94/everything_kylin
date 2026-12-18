@@ -25,6 +25,7 @@ pub enum Filter {
     Modified { op: CmpOp, day: i64 },
     Path(String),
     Regex(String),
+    Content(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -250,6 +251,12 @@ impl Parser {
                         return Err(format!("正则表达式无效: {}", error));
                     }
                     return Ok(Expr::Filter(Filter::Regex(value)));
+                }
+                "content" => {
+                    if value.trim().is_empty() {
+                        return Err("content: 后面需要内容关键词；含空格时请加双引号".to_string());
+                    }
+                    return Ok(Expr::Filter(Filter::Content(value)));
                 }
                 "sort" => {
                     self.sort = Some(match value.to_ascii_lowercase().as_str() {
@@ -511,6 +518,7 @@ fn filter_matches(
     is_dir: bool,
     size: u64,
     mtime_ns: i64,
+    content_match: &dyn Fn(&str) -> bool,
 ) -> bool {
     match filter {
         Filter::Ext(extensions) => {
@@ -553,6 +561,7 @@ fn filter_matches(
             Some(regex) => regex.is_match(&String::from_utf8_lossy(name)),
             None => false,
         },
+        Filter::Content(text) => !is_dir && content_match(text),
     }
 }
 
@@ -561,6 +570,7 @@ fn filter_matches(
 pub struct PreparedQuery {
     expr: Expr,
     regexes: HashMap<String, Regex>,
+    content_queries: Vec<String>,
     sort: Option<SortKey>,
     descending: bool,
 }
@@ -578,9 +588,14 @@ impl PreparedQuery {
                 .map_err(|error| format!("正则表达式无效: {}", error))?;
             regexes.insert(pattern, compiled);
         }
+        let mut content_queries: Vec<String> = Vec::new();
+        collect_content_queries(&parsed.expr, &mut content_queries);
+        content_queries.sort();
+        content_queries.dedup();
         Ok(PreparedQuery {
             expr: parsed.expr,
             regexes,
+            content_queries,
             sort: parsed.sort,
             descending: parsed.descending,
         })
@@ -598,6 +613,14 @@ impl PreparedQuery {
         self.descending
     }
 
+    pub fn content_queries(&self) -> &[String] {
+        &self.content_queries
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.content_queries.is_empty()
+    }
+
     pub fn evaluate(
         &self,
         name: &[u8],
@@ -606,7 +629,28 @@ impl PreparedQuery {
         size: u64,
         mtime_ns: i64,
     ) -> bool {
-        evaluate_expr(&self.expr, &self.regexes, name, parent, is_dir, size, mtime_ns)
+        self.evaluate_with_content(name, parent, is_dir, size, mtime_ns, &|_| false)
+    }
+
+    pub fn evaluate_with_content(
+        &self,
+        name: &[u8],
+        parent: &[u8],
+        is_dir: bool,
+        size: u64,
+        mtime_ns: i64,
+        content_match: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        evaluate_expr(
+            &self.expr,
+            &self.regexes,
+            name,
+            parent,
+            is_dir,
+            size,
+            mtime_ns,
+            content_match,
+        )
     }
 }
 
@@ -623,6 +667,19 @@ fn collect_regexes(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+fn collect_content_queries(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Filter(Filter::Content(text)) => out.push(text.clone()),
+        Expr::And(items) | Expr::Or(items) => {
+            for item in items {
+                collect_content_queries(item, out);
+            }
+        }
+        Expr::Not(inner) => collect_content_queries(inner, out),
+        _ => {}
+    }
+}
+
 /// 按路径各段和名字求值；parent 是相对 root 的父目录路径（根目录为空字节串）。
 fn evaluate_expr(
     expr: &Expr,
@@ -632,18 +689,55 @@ fn evaluate_expr(
     is_dir: bool,
     size: u64,
     mtime_ns: i64,
+    content_match: &dyn Fn(&str) -> bool,
 ) -> bool {
     match expr {
         Expr::Term(term) => term_matches(term, name),
-        Expr::Filter(filter) => filter_matches(filter, regexes, name, parent, is_dir, size, mtime_ns),
+        Expr::Filter(filter) => filter_matches(
+            filter,
+            regexes,
+            name,
+            parent,
+            is_dir,
+            size,
+            mtime_ns,
+            content_match,
+        ),
         Expr::MatchAll => true,
-        Expr::And(items) => items
-            .iter()
-            .all(|item| evaluate_expr(item, regexes, name, parent, is_dir, size, mtime_ns)),
-        Expr::Or(items) => items
-            .iter()
-            .any(|item| evaluate_expr(item, regexes, name, parent, is_dir, size, mtime_ns)),
-        Expr::Not(inner) => !evaluate_expr(inner, regexes, name, parent, is_dir, size, mtime_ns),
+        Expr::And(items) => items.iter().all(|item| {
+            evaluate_expr(
+                item,
+                regexes,
+                name,
+                parent,
+                is_dir,
+                size,
+                mtime_ns,
+                content_match,
+            )
+        }),
+        Expr::Or(items) => items.iter().any(|item| {
+            evaluate_expr(
+                item,
+                regexes,
+                name,
+                parent,
+                is_dir,
+                size,
+                mtime_ns,
+                content_match,
+            )
+        }),
+        Expr::Not(inner) => !evaluate_expr(
+            inner,
+            regexes,
+            name,
+            parent,
+            is_dir,
+            size,
+            mtime_ns,
+            content_match,
+        ),
     }
 }
 
@@ -651,7 +745,10 @@ fn evaluate_expr(
 pub fn possible_kinds(expr: &Expr) -> (bool, bool) {
     match expr {
         Expr::Term(_) | Expr::MatchAll => (true, true),
-        Expr::Filter(Filter::Ext(_)) | Expr::Filter(Filter::Size { .. }) | Expr::Filter(Filter::Modified { .. }) => {
+        Expr::Filter(Filter::Ext(_))
+        | Expr::Filter(Filter::Size { .. })
+        | Expr::Filter(Filter::Modified { .. })
+        | Expr::Filter(Filter::Content(_)) => {
             (true, false)
         }
         Expr::Filter(Filter::Type { files, dirs }) => (*files, *dirs),
@@ -729,6 +826,23 @@ mod tests {
         assert!(!matches("dm:<2026-01-02", "a.txt", "", false, 1, jan2));
         assert!(matches("path:sub", "a.txt", "/x/sub", false, 1, 0));
         assert!(!matches("path:other", "a.txt", "/x/sub", false, 1, 0));
+        assert!(matches("content:\"预算 报告\"", "a.txt", "", false, 1, 0) == false);
+    }
+
+    #[test]
+    fn content_filter_uses_supplied_matcher_and_excludes_dirs() {
+        let parsed = parse_query_full("content:预算 ext:txt").unwrap();
+        let prepared = PreparedQuery::new(parsed).unwrap();
+        assert_eq!(prepared.content_queries(), &["预算".to_string()]);
+        assert!(prepared.has_content());
+        let matcher = |query: &str| query == "预算";
+        assert!(prepared.evaluate_with_content(b"a.txt", b"", false, 1, 0, &matcher));
+        assert!(!prepared.evaluate_with_content(b"a.pdf", b"", false, 1, 0, &matcher));
+        assert!(!prepared.evaluate_with_content(b"a.txt", b"", false, 1, 0, &|_| false));
+        assert!(!prepared.evaluate_with_content(b"dir", b"", true, 0, 0, &matcher));
+        let (files, dirs) = possible_kinds(&parse_query("content:预算").unwrap());
+        assert!(files && !dirs);
+        assert!(parse_query("content:").is_err());
     }
 
     #[test]

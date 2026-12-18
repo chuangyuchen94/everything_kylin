@@ -1,14 +1,23 @@
-# 麒麟文件搜索：阶段 3 完整包（自动化接口/EFU/HTTP + P1 桌面增强）
+# 麒麟文件搜索：阶段 4 完整包（内容搜索/自动化接口/桌面增强）
 
 本包包含三个可执行文件：
 
 | 文件 | 作用 |
 |---|---|
-| `ksearchd` | 守护进程：快照、增量覆盖层、inotify、目录对账、查询引擎、HTTP JSON 接口 |
-| `ksearchctl` | 命令行客户端：搜索/JSON、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
-| `ksearchgui` | Qt5 图形界面（含保存的搜索菜单、导入列表来源显示） |
+| `ksearchd` | 守护进程：快照、增量覆盖层、inotify、目录对账、查询引擎、内容解析 worker、HTTP JSON 接口 |
+| `ksearchctl` | 命令行客户端：搜索/JSON、内容检索、状态与索引控制、EFU 导入导出、保存搜索、roots 配置管理 |
+| `ksearchgui` | Qt5 图形界面（含内容覆盖范围菜单、保存的搜索、导入列表来源显示） |
 
 详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`。
+
+## 阶段 4 新增
+
+- **选择性内容搜索**：配置 `[content]` 的 `enabled = true` 和 `dir = ...` 后启用；默认关闭时不建内容索引、不启动解析 worker、零额外占用。
+- **独立解析 worker**：`ksearchd --content-worker` 独立进程解析，带内存/CPU 限制和超时；崩溃、超时只终止 worker，不影响守护进程；失败原因记录且文件不变不重试。
+- **首期格式**：TXT/UTF-8/UTF-16/GB18030、HTML、DOCX/XLSX/PPTX、ODT/ODS/ODP、PDF（含中文 ToUnicode）；旧版 Office/WPS 明确不索引，不在支持矩阵内的不承诺。
+- **位置倒排索引**：中文二元组 + 拉丁词，短语用位置连续性验证；归一化文本按配额保存用于摘要；内容索引持久化在 `<data_dir>/content/index.bin`。
+- **查询与接口**：主搜索支持 `content:关键词` / `content:"短语"` 过滤器；新增 `ksearchctl content`、`content-status`、`content-reindex`；HTTP 新增 `/v1/content`、`/v1/content/status`；状态/JSON 输出覆盖目录、已索引/失败/跳过数量、配额、未支持类型和错误明细。
+- **界面覆盖提示**：菜单/托盘新增“内容搜索覆盖范围…”，显示覆盖目录、已索引/未索引类型、文档统计、配额、解析失败原因；搜索提示支持 `content:`。
 
 ## 阶段 3 新增
 
@@ -74,12 +83,13 @@
 先把三个二进制放在同一个目录，再运行：
 
 ```bash
-# 守护进程五套回归测试（临时目录，不访问真实数据）
+# 守护进程六套回归测试（临时目录，不访问真实数据）
 bash tests/smoke_linux.sh
 bash tests/snapshot_reconcile_linux.sh
 bash tests/query_search_linux.sh
 bash tests/multiroot_config_linux.sh
 bash tests/phase3_api_linux.sh   # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
+bash tests/phase4_content_linux.sh  # 内容解析、短语检索、content:、worker 隔离、配额
 
 # 界面测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
@@ -91,6 +101,7 @@ bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉
 - 复杂表达式（布尔/通配符/过滤器）会扫描全部条目，简单单词走索引快速路径；结果同时有文件和目录时交替合并显示，可用 `type:file` / `type:dir` 限定；
 - 没有预览面板、筛选侧栏和历史记录；已有基于共享文件的“保存的搜索”；排序时最多对每类 50,000 个候选排序；
 - HTTP 接口只读且无 TLS；ETP 未实现，替代接口为 CLI JSON / 回环 HTTP JSON / EFU；
+- 内容搜索只覆盖配置的 `[content] dir`，不做 OCR、旧版二进制 Office（doc/xls/ppt）和 WPS 私有格式；超大文档只索引前 512 KiB/100,000 个 token；解析失败记录需文件变化或重建内容索引后才会重试；
 - 目录结果不带大小/修改时间；
 - 界面只有一个后台查询线程，在途复杂查询不能强制取消；
 - 停机期间原地修改文件内容、不改文件名的情况，目录对账发现不了（运行期间由 inotify 覆盖）；
@@ -100,11 +111,11 @@ bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉
 ## 包内结构
 
 ```
-kylin-search-p3/
+kylin-search-p4/
 ├── ksearchd / ksearchctl / ksearchgui
 ├── README.md
 ├── docs/{ksearchd.md, ksearchgui.md}
-├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
     └── phase2/gui/        # Qt5 界面源码、CMake、Dockerfile、测试

@@ -1,6 +1,6 @@
 [package]
 name = "ksearch"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2018"
 publish = false
 
@@ -17,11 +17,15 @@ name = "ksearchctl"
 path = "src/bin/ksearchctl.rs"
 
 [dependencies]
+encoding_rs = "0.8"
+pdf-extract = "0.12.1"
 regex = "1"
 unicode-normalization = "0.1"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+

@@ -14,6 +14,14 @@ pub struct FileConfig {
     pub http_bind: Option<String>,
     pub http_token: Option<String>,
     pub http_allow_remote: Option<bool>,
+    pub content_enabled: Option<bool>,
+    pub content_dirs: Vec<PathBuf>,
+    pub content_types: Vec<String>,
+    pub content_max_file_size: Option<u64>,
+    pub content_max_index_bytes: Option<u64>,
+    pub content_parse_timeout_secs: Option<u64>,
+    pub content_scan_interval_secs: Option<u64>,
+    pub content_worker_memory_mb: Option<u64>,
 }
 
 fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
@@ -69,6 +77,7 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
         None,
         General,
         Root,
+        Content,
     }
 
     let mut config = FileConfig::default();
@@ -102,6 +111,9 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
                     section = Section::Root;
                     config.roots.push(PathBuf::new());
                     root_has_path = false;
+                }
+                "content" => {
+                    section = Section::Content;
                 }
                 other => {
                     return Err(format!("第 {} 行: 未知配置节 [{}]", line_no, other));
@@ -192,6 +204,63 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
                     return Err(format!("第 {} 行: 未知配置项 {}", line_no, other));
                 }
             },
+            Section::Content => {
+                let trimmed = value.trim();
+                match key.as_str() {
+                    "enabled" | "enable" => {
+                        config.content_enabled = Some(parse_bool(&key, &value)?);
+                    }
+                    "dir" | "path" => {
+                        if trimmed.is_empty() {
+                            return Err(format!("第 {} 行: 内容目录不能为空", line_no));
+                        }
+                        config.content_dirs.push(PathBuf::from(trimmed));
+                    }
+                    "max_file_size" => {
+                        let number: u64 = parse_number(&key, &value)?;
+                        if number == 0 {
+                            return Err(format!("第 {} 行: max_file_size 必须大于 0", line_no));
+                        }
+                        config.content_max_file_size = Some(number);
+                    }
+                    "max_index_bytes" => {
+                        config.content_max_index_bytes = Some(parse_number(&key, &value)?);
+                    }
+                    "parse_timeout_secs" => {
+                        let number: u64 = parse_number(&key, &value)?;
+                        if number == 0 || number > 600 {
+                            return Err(format!("第 {} 行: parse_timeout_secs 取值范围为 1..600", line_no));
+                        }
+                        config.content_parse_timeout_secs = Some(number);
+                    }
+                    "scan_interval_secs" => {
+                        config.content_scan_interval_secs = Some(parse_number(&key, &value)?);
+                    }
+                    "worker_memory_mb" => {
+                        let number: u64 = parse_number(&key, &value)?;
+                        if number < 32 || number > 8192 {
+                            return Err(format!("第 {} 行: worker_memory_mb 取值范围为 32..8192", line_no));
+                        }
+                        config.content_worker_memory_mb = Some(number);
+                    }
+                    "types" | "type" => {
+                        let mut added = 0usize;
+                        for part in trimmed.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                            let cleaned = part.trim().trim_start_matches('.').to_ascii_lowercase();
+                            if !cleaned.is_empty() {
+                                config.content_types.push(cleaned);
+                                added += 1;
+                            }
+                        }
+                        if added == 0 {
+                            return Err(format!("第 {} 行: {} 不能为空", line_no, key));
+                        }
+                    }
+                    other => {
+                        return Err(format!("第 {} 行: 未知内容配置项 {}", line_no, other));
+                    }
+                }
+            }
         }
     }
     finish_root(section, root_has_path, text.lines().count() + 1)?;
@@ -241,6 +310,44 @@ pub fn serialize_config(config: &FileConfig) -> String {
     }
     for value in &config.excludes {
         write_general(format!("exclude = {}\n", value));
+    }
+    let has_content = config.content_enabled.is_some()
+        || !config.content_dirs.is_empty()
+        || !config.content_types.is_empty()
+        || config.content_max_file_size.is_some()
+        || config.content_max_index_bytes.is_some()
+        || config.content_parse_timeout_secs.is_some()
+        || config.content_scan_interval_secs.is_some()
+        || config.content_worker_memory_mb.is_some();
+    if has_content {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[content]\n");
+        if let Some(value) = config.content_enabled {
+            out.push_str(&format!("enabled = {}\n", value));
+        }
+        if let Some(value) = config.content_max_file_size {
+            out.push_str(&format!("max_file_size = {}\n", value));
+        }
+        if let Some(value) = config.content_max_index_bytes {
+            out.push_str(&format!("max_index_bytes = {}\n", value));
+        }
+        if let Some(value) = config.content_parse_timeout_secs {
+            out.push_str(&format!("parse_timeout_secs = {}\n", value));
+        }
+        if let Some(value) = config.content_scan_interval_secs {
+            out.push_str(&format!("scan_interval_secs = {}\n", value));
+        }
+        if let Some(value) = config.content_worker_memory_mb {
+            out.push_str(&format!("worker_memory_mb = {}\n", value));
+        }
+        if !config.content_types.is_empty() {
+            out.push_str(&format!("types = {}\n", config.content_types.join(",")));
+        }
+        for dir in &config.content_dirs {
+            out.push_str(&format!("dir = {}\n", dir.display()));
+        }
     }
     for root in &config.roots {
         if !out.is_empty() {
@@ -321,8 +428,55 @@ path = '/data/work space'
             http_bind: Some("127.0.0.1:9000".to_string()),
             http_token: None,
             http_allow_remote: Some(false),
+            content_enabled: None,
+            content_dirs: Vec::new(),
+            content_types: Vec::new(),
+            content_max_file_size: None,
+            content_max_index_bytes: None,
+            content_parse_timeout_secs: None,
+            content_scan_interval_secs: None,
+            content_worker_memory_mb: None,
         };
         let serialized = serialize_config(&config);
         assert_eq!(parse_config(&serialized).unwrap(), config);
+    }
+
+    #[test]
+    fn parses_and_serializes_content_section() {
+        let text = r#"
+[general]
+data_dir = /tmp/data
+
+[content]
+enabled = true
+dir = ~/Documents
+dir = /data/work
+max_file_size = 5242880
+max_index_bytes = 1048576
+parse_timeout_secs = 5
+scan_interval_secs = 0
+worker_memory_mb = 128
+types = txt, md, pdf
+type = docx
+
+[root]
+path = /home/user
+"#;
+        let config = parse_config(text).unwrap();
+        assert_eq!(config.content_enabled, Some(true));
+        assert_eq!(
+            config.content_dirs,
+            vec![PathBuf::from("~/Documents"), PathBuf::from("/data/work")]
+        );
+        assert_eq!(config.content_types, vec!["txt", "md", "pdf", "docx"]);
+        assert_eq!(config.content_max_file_size, Some(5_242_880));
+        assert_eq!(config.content_max_index_bytes, Some(1_048_576));
+        assert_eq!(config.content_parse_timeout_secs, Some(5));
+        assert_eq!(config.content_scan_interval_secs, Some(0));
+        assert_eq!(config.content_worker_memory_mb, Some(128));
+        let serialized = serialize_config(&config);
+        assert_eq!(parse_config(&serialized).unwrap(), config);
+        assert!(parse_config("[content]\nunknown = 1\n[root]\npath=/a\n").is_err());
+        assert!(parse_config("[content]\nenabled = maybe\n[root]\npath=/a\n").is_err());
     }
 }

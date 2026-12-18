@@ -1,3 +1,4 @@
+use crate::content::ContentMatch;
 use crate::engine::{display_name_component, QueryHit};
 use std::collections::BTreeMap;
 
@@ -218,6 +219,43 @@ pub fn lists_json(lists: &[(String, usize, usize, usize)]) -> String {
     out
 }
 
+pub fn content_search_json(
+    query: &str,
+    limit: usize,
+    elapsed_ms: u64,
+    hits: &[ContentMatch],
+) -> String {
+    let mut out = String::new();
+    out.push('{');
+    out.push_str(&format!("\"schema_version\":{}", SCHEMA_VERSION));
+    out.push_str(",\"ok\":true,\"command\":\"content\"");
+    out.push_str(&format!(",\"query\":{}", json_string(query)));
+    out.push_str(&format!(",\"limit\":{}", limit));
+    out.push_str(&format!(",\"elapsed_ms\":{}", elapsed_ms));
+    out.push_str(&format!(",\"count\":{}", hits.len()));
+    out.push_str(",\"results\":[");
+    for (index, hit) in hits.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let path = String::from_utf8_lossy(&hit.path);
+        let name = String::from_utf8_lossy(display_name_component(&hit.path));
+        out.push_str(&format!(
+            "{{\"name\":{},\"path\":{},\"path_hex\":{},\"kind\":\"file\",\"size\":{},\"mtime_ns\":{},\"ext\":{},\"snippet\":{},\"truncated\":{}}}",
+            json_string(&name),
+            json_string(&path),
+            json_string(&crate::protocol::hex_encode(&hit.path)),
+            hit.size,
+            hit.mtime_ns,
+            json_string(&hit.ext),
+            json_string(&hit.snippet),
+            if hit.truncated { "true" } else { "false" }
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
 fn parse_root_index(key: &str, prefix: &str) -> Option<(usize, String)> {
     let rest = key.strip_prefix(prefix)?;
     let (index_part, field) = rest.split_once('.')?;
@@ -233,6 +271,8 @@ fn typed_scalar(key: &str, value: &str) -> String {
             | "http_enabled"
             | "http_allow_remote"
             | "http_token_required"
+            | "content_enabled"
+            | "content_scanning"
     );
     if bool_key {
         let truthy = matches!(value, "true" | "1" | "yes" | "on");
@@ -250,6 +290,12 @@ fn typed_scalar(key: &str, value: &str) -> String {
         }
         return json_string(value);
     }
+    if matches!(
+        key,
+        "content_types" | "content_unsupported_types" | "content_last_error"
+    ) {
+        return json_string(value);
+    }
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         return value.to_string();
     }
@@ -261,9 +307,16 @@ fn typed_scalar(key: &str, value: &str) -> String {
 
 /// 把守护进程 `STATUS` 的 key=value 行转成稳定 JSON 结构。
 pub fn status_lines_to_json(lines: &[String]) -> String {
+    status_lines_to_json_as(lines, "status")
+}
+
+pub fn status_lines_to_json_as(lines: &[String], command: &str) -> String {
     let mut simple: Vec<(String, String)> = Vec::new();
     let mut roots: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
     let mut lists: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    let mut content_dirs: BTreeMap<usize, String> = BTreeMap::new();
+    let mut content_errors: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    let mut content_skips: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
     for line in lines {
         let (key, value) = match line.split_once('=') {
             Some(pair) => pair,
@@ -273,6 +326,20 @@ pub fn status_lines_to_json(lines: &[String]) -> String {
             roots.entry(index).or_default().insert(field, value.to_string());
         } else if let Some((index, field)) = parse_root_index(key, "list[") {
             lists.entry(index).or_default().insert(field, value.to_string());
+        } else if let Some((index, field)) = parse_root_index(key, "content_dir[") {
+            if field == "path" {
+                content_dirs.insert(index, value.to_string());
+            }
+        } else if let Some((index, field)) = parse_root_index(key, "content_error[") {
+            content_errors
+                .entry(index)
+                .or_default()
+                .insert(field, value.to_string());
+        } else if let Some((index, field)) = parse_root_index(key, "content_skip[") {
+            content_skips
+                .entry(index)
+                .or_default()
+                .insert(field, value.to_string());
         } else {
             simple.push((key.to_string(), value.to_string()));
         }
@@ -281,7 +348,7 @@ pub fn status_lines_to_json(lines: &[String]) -> String {
     let mut out = String::new();
     out.push('{');
     out.push_str(&format!("\"schema_version\":{}", SCHEMA_VERSION));
-    out.push_str(",\"ok\":true,\"command\":\"status\"");
+    out.push_str(&format!(",\"ok\":true,\"command\":{}", json_string(command)));
     out.push_str(",\"result\":{");
     let mut first = true;
     for (key, value) in &simple {
@@ -295,6 +362,7 @@ pub fn status_lines_to_json(lines: &[String]) -> String {
         if !first {
             out.push(',');
         }
+        first = false;
         out.push_str("\"root_details\":[");
         for (position, (_, fields)) in roots.iter().enumerate() {
             if position > 0 {
@@ -328,6 +396,7 @@ pub fn status_lines_to_json(lines: &[String]) -> String {
         if !first {
             out.push(',');
         }
+        first = false;
         out.push_str("\"lists\":[");
         for (position, (_, fields)) in lists.iter().enumerate() {
             if position > 0 {
@@ -352,6 +421,59 @@ pub fn status_lines_to_json(lines: &[String]) -> String {
                 out.push_str(&format!("{}:{}", json_string(key), typed));
             }
             out.push('}');
+        }
+        out.push(']');
+    }
+    if !content_dirs.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str("\"content_dirs\":[");
+        for (position, (_, path)) in content_dirs.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_string(path));
+        }
+        out.push(']');
+    }
+    if !content_errors.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str("\"content_error_details\":[");
+        for (position, (_, fields)) in content_errors.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            let path = fields.get("path").map(String::as_str).unwrap_or("");
+            let reason = fields.get("reason").map(String::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "{{\"path\":{},\"reason\":{}}}",
+                json_string(path),
+                json_string(reason)
+            ));
+        }
+        out.push(']');
+    }
+    if !content_skips.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("\"content_skip_details\":[");
+        for (position, (_, fields)) in content_skips.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            let path = fields.get("path").map(String::as_str).unwrap_or("");
+            let reason = fields.get("reason").map(String::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "{{\"path\":{},\"reason\":{}}}",
+                json_string(path),
+                json_string(reason)
+            ));
         }
         out.push(']');
     }
@@ -413,6 +535,11 @@ mod tests {
             "root[0].base_path=-".to_string(),
             "list[0].name=导入".to_string(),
             "list[0].entries=2".to_string(),
+            "content_enabled=true".to_string(),
+            "content_indexed=3".to_string(),
+            "content_dir[0].path=/tmp/docs".to_string(),
+            "content_error[0].path=/tmp/docs/bad.pdf".to_string(),
+            "content_error[0].reason=PDF 解析失败".to_string(),
         ];
         let json = status_lines_to_json(&lines);
         assert!(json.contains("\"roots\":1"));
@@ -420,6 +547,27 @@ mod tests {
         assert!(json.contains("\"http_bind\":null"));
         assert!(json.contains("\"root_details\":[{\"path\":\"/tmp/r\",\"base_files\":3,\"base_path\":null}]"));
         assert!(json.contains("\"lists\":[{\"name\":\"导入\",\"entries\":2}]"));
+        assert!(json.contains("\"content_enabled\":true"));
+        assert!(json.contains("\"content_dirs\":[\"/tmp/docs\"]"));
+        assert!(json.contains("\"content_error_details\":[{\"path\":\"/tmp/docs/bad.pdf\",\"reason\":\"PDF 解析失败\"}]"));
+    }
+
+    #[test]
+    fn content_search_json_has_snippets() {
+        let hits = vec![ContentMatch {
+            path: "/tmp/报告.docx".as_bytes().to_vec(),
+            size: 100,
+            mtime_ns: 7,
+            ext: "docx".to_string(),
+            snippet: "年度预算报告".to_string(),
+            truncated: false,
+        }];
+        let json = content_search_json("预算", 10, 2, &hits);
+        assert!(json.starts_with("{\"schema_version\":1,\"ok\":true"));
+        assert!(json.contains("\"command\":\"content\""));
+        assert!(json.contains("\"name\":\"报告.docx\""));
+        assert!(json.contains("\"snippet\":\"年度预算报告\""));
+        assert!(json.contains("\"ext\":\"docx\""));
     }
 
     #[test]

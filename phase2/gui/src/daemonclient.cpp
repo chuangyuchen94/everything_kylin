@@ -151,6 +151,44 @@ bool DaemonClient::exchange(const QByteArray &request, QByteArray *response, QSt
     return true;
 }
 
+bool DaemonClient::status(QStringList *lines, QString *error) const
+{
+    lines->clear();
+    QByteArray response;
+    if (!exchange(QByteArrayLiteral("STATUS"), &response, error)) {
+        return false;
+    }
+    const QList<QByteArray> rows = response.split('\n');
+    bool sawOk = false;
+    bool sawEnd = false;
+    for (const QByteArray &rawLine : rows) {
+        const QByteArray line = rawLine.trimmed();
+        if (line.isEmpty()) {
+            continue;
+        }
+        if (line.startsWith("ERR ")) {
+            if (error) *error = QString::fromUtf8(line.mid(4));
+            return false;
+        }
+        if (line == "OK") {
+            sawOk = true;
+            continue;
+        }
+        if (line == "END") {
+            sawEnd = true;
+            break;
+        }
+        if (sawOk) {
+            lines->append(QString::fromUtf8(line));
+        }
+    }
+    if (!sawOk || !sawEnd) {
+        if (error) *error = QStringLiteral("守护进程状态响应不完整");
+        return false;
+    }
+    return true;
+}
+
 bool DaemonClient::search(const QString &query,
                           int limit,
                           int threads,

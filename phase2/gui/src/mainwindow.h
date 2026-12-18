@@ -77,6 +77,7 @@ private:
     void ensureDaemon();
     void populateSavedMenu();
     void saveCurrentSearch();
+    void showContentCoverage();
     void sortResults();
     void updateMoreButton();
     int selectedRow() const;
@@ -98,6 +99,7 @@ private:
     QMenu *m_savedMenu = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_autostartAction = nullptr;
+    QAction *m_contentCoverageAction = nullptr;
     QAction *m_quitAction = nullptr;
     QAction *m_showAction = nullptr;
     Hotkey *m_hotkey = nullptr;

@@ -2,6 +2,8 @@
 mod platform {
     use ksearch::api;
     use ksearch::config::{parse_config, FileConfig};
+    use ksearch::content::{ContentConfig, ContentService};
+    use ksearch::content_extract;
     use ksearch::efu;
     use ksearch::engine::{
         build_snapshot_multi, bytes_to_path, load_latest_snapshot_multi, read_engine,
@@ -58,6 +60,17 @@ ksearchd — 文件搜索守护进程（每用户一个，支持多根目录和�
   # http_token = 至少8位的访问令牌（也可用 KSEARCH_HTTP_TOKEN）
   # http_allow_remote = true 必须显式打开；非回环绑定同时要求令牌
 
+  # 内容搜索（阶段 4）：默认关闭；开启后只扫描下面指定的内容目录。
+  # [content]
+  # enabled = true
+  # dir = ~/Documents
+  # max_file_size = 10485760
+  # max_index_bytes = 268435456
+  # parse_timeout_secs = 10
+  # scan_interval_secs = 60
+  # worker_memory_mb = 256
+  # types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf
+
   [root]
   path = ~/Documents
   [root]
@@ -90,6 +103,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         http_bind: Option<SocketAddr>,
         http_token: Option<String>,
         http_allow_remote: bool,
+        content: Option<ContentConfig>,
     }
 
     fn arg_value(args: &[String], name: &str) -> Option<String> {
@@ -308,6 +322,64 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             }
         };
 
+        let content = if file_config.content_enabled.unwrap_or(false) {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for raw in &file_config.content_dirs {
+                let expanded = expand_user_path(&raw.to_string_lossy(), &home);
+                let canonical = fs::canonicalize(&expanded)
+                    .map_err(|error| format!("内容目录不可用 {}: {}", expanded.display(), error))?;
+                if !canonical.is_dir() {
+                    return Err(format!("内容目录不是目录: {}", canonical.display()));
+                }
+                if !dirs.contains(&canonical) {
+                    dirs.push(canonical);
+                }
+            }
+            if dirs.is_empty() {
+                return Err("[content] enabled = true 时至少需要一个 dir = <目录>".to_string());
+            }
+            let mut types: Vec<String> = if file_config.content_types.is_empty() {
+                content_extract::SUPPORTED_TYPES
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect()
+            } else {
+                file_config.content_types.clone()
+            };
+            types.sort();
+            types.dedup();
+            for content_type in &types {
+                if !content_extract::is_supported_type(content_type) {
+                    return Err(format!(
+                        "不支持的内容类型 \"{}\"；首期支持: {}（旧版 Office 和 WPS 私有格式不在支持范围）",
+                        content_type,
+                        content_extract::SUPPORTED_TYPES.join(",")
+                    ));
+                }
+            }
+            let max_file_size = file_config
+                .content_max_file_size
+                .unwrap_or(10 * 1024 * 1024);
+            let max_index_bytes = file_config
+                .content_max_index_bytes
+                .unwrap_or(256 * 1024 * 1024);
+            let parse_timeout_secs = file_config.content_parse_timeout_secs.unwrap_or(10);
+            let scan_interval_secs = file_config.content_scan_interval_secs.unwrap_or(60);
+            let worker_memory_mb = file_config.content_worker_memory_mb.unwrap_or(256);
+            Some(ContentConfig {
+                enabled: true,
+                dirs,
+                types,
+                max_file_size,
+                max_index_bytes,
+                parse_timeout_secs,
+                scan_interval_secs,
+                worker_memory_mb,
+            })
+        } else {
+            None
+        };
+
         Ok(Options {
             roots,
             excludes,
@@ -320,6 +392,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             http_bind,
             http_token,
             http_allow_remote: http_allow_remote && http_bind.is_some(),
+            content,
         })
     }
 
@@ -534,6 +607,33 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         Ok(format!("unimported name={}", one_line(&name)))
     }
 
+    fn content_status_lines(shared: &Shared) -> Vec<String> {
+        if let Some(content) = &shared.content {
+            content.status_lines()
+        } else {
+            vec![
+                "content_enabled=false".to_string(),
+                "content_scanning=false".to_string(),
+                "content_generation=0".to_string(),
+                "content_scan_count=0".to_string(),
+                "content_indexed=0".to_string(),
+                "content_errors=0".to_string(),
+                "content_skipped=0".to_string(),
+                "content_used_bytes=0".to_string(),
+                "content_quota_bytes=0".to_string(),
+                "content_types=".to_string(),
+                format!(
+                    "content_unsupported_types={}",
+                    content_extract::UNSUPPORTED_TYPES.join(",")
+                ),
+                "content_dir_count=0".to_string(),
+                "content_last_scan_unix=0".to_string(),
+                "content_last_scan_ms=0".to_string(),
+                "content_last_error=".to_string(),
+            ]
+        }
+    }
+
     fn status_lines(shared: &Shared) -> Vec<String> {
         let engine = read_engine(shared);
         let mut lines = Vec::new();
@@ -636,6 +736,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             lines.push(format!("list[{}].files={}", index, list.file_count));
             lines.push(format!("list[{}].dirs={}", index, list.dir_count));
         }
+        lines.extend(content_status_lines(shared));
         lines.push(format!("uptime_secs={}", shared.started.elapsed().as_secs()));
         lines
     }
@@ -819,6 +920,56 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 };
                 send_http_json(&mut stream, 200, &api::lists_json(&lists), &[]);
             }
+            "/v1/content" => {
+                let query = match request.param("q") {
+                    Some(value) if !value.is_empty() => value.to_string(),
+                    _ => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("content"), "缺少非空的 q 参数"),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+                let limit = match parse_http_usize(request.param("limit"), 50, 1, 100_000, "limit")
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("content"), &error),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+                let content = match &shared.content {
+                    Some(value) => value,
+                    None => {
+                        send_http_json(
+                            &mut stream,
+                            400,
+                            &api::error_json(Some("content"), "内容索引未启用"),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+                let started = Instant::now();
+                let hits = content.search(&query, limit);
+                shared.queries.fetch_add(1, Ordering::Relaxed);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let body = api::content_search_json(&query, limit, elapsed_ms, &hits);
+                send_http_json(&mut stream, 200, &body, &[]);
+            }
+            "/v1/content/status" => {
+                let lines = content_status_lines(&shared);
+                let body = api::status_lines_to_json_as(&lines, "content-status");
+                send_http_json(&mut stream, 200, &body, &[]);
+            }
             "/v1/search" => {
                 let query = match request.param("q") {
                     Some(value) if !value.is_empty() => value.to_string(),
@@ -861,7 +1012,18 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 let started = Instant::now();
                 let result = {
                     let engine = read_engine(&shared);
-                    engine.search(&query, limit, resolve_threads(threads))
+                    match &shared.content {
+                        Some(content) => {
+                            let content_index = content.index_read();
+                            engine.search_with_content(
+                                &query,
+                                limit,
+                                resolve_threads(threads),
+                                Some(&content_index),
+                            )
+                        }
+                        None => engine.search(&query, limit, resolve_threads(threads)),
+                    }
                 };
                 match result {
                     Ok(hits) => {
@@ -948,10 +1110,16 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 }
                 "PAUSE" => {
                     shared.paused.store(true, Ordering::SeqCst);
+                    if let Some(content) = &shared.content {
+                        content.set_paused(true);
+                    }
                     writeln!(writer, "OK paused").map_err(|error| error.to_string())?;
                 }
                 "RESUME" => {
                     shared.paused.store(false, Ordering::SeqCst);
+                    if let Some(content) = &shared.content {
+                        content.set_paused(false);
+                    }
                     writeln!(writer, "OK resumed").map_err(|error| error.to_string())?;
                 }
                 "REFRESH" => {
@@ -974,7 +1142,65 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
+                    if let Some(content) = &shared.content {
+                        content.request_scan();
+                    }
                     writeln!(writer, "OK refreshed").map_err(|error| error.to_string())?;
+                }
+                "CONTENT_STATUS" => {
+                    writeln!(writer, "OK").map_err(|error| error.to_string())?;
+                    for line in content_status_lines(&shared) {
+                        writeln!(writer, "{}", line).map_err(|error| error.to_string())?;
+                    }
+                    writeln!(writer, "END").map_err(|error| error.to_string())?;
+                }
+                "CONTENT_REINDEX" => {
+                    if shared.paused.load(Ordering::SeqCst) {
+                        return Err("索引已暂停，先执行 RESUME".to_string());
+                    }
+                    match &shared.content {
+                        Some(content) => {
+                            content.request_scan();
+                            writeln!(writer, "OK content_scan_requested")
+                                .map_err(|error| error.to_string())?;
+                        }
+                        None => return Err("内容索引未启用".to_string()),
+                    }
+                }
+                "CONTENT" => {
+                    if parts.len() != 3 {
+                        return Err("用法: CONTENT <limit> <hex-query>".to_string());
+                    }
+                    let limit: usize = parts[1]
+                        .parse()
+                        .map_err(|_| "limit 必须是整数".to_string())?;
+                    if limit == 0 || limit > 100_000 {
+                        return Err("limit 取值范围为 1..100000".to_string());
+                    }
+                    let query_bytes = hex_decode(parts[2])?;
+                    let query = String::from_utf8(query_bytes)
+                        .map_err(|_| "查询文本必须是 UTF-8".to_string())?;
+                    let content = match &shared.content {
+                        Some(value) => value,
+                        None => return Err("内容索引未启用".to_string()),
+                    };
+                    let hits = content.search(&query, limit);
+                    shared.queries.fetch_add(1, Ordering::Relaxed);
+                    writeln!(writer, "OK {}", hits.len()).map_err(|error| error.to_string())?;
+                    for hit in &hits {
+                        writeln!(
+                            writer,
+                            "CHIT {} {} {} {} {} {}",
+                            hit.size,
+                            hit.mtime_ns,
+                            hit.ext,
+                            if hit.truncated { 1 } else { 0 },
+                            hex_encode(&hit.path),
+                            hex_encode(hit.snippet.as_bytes())
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
                 "LISTS" => {
                     let lists: Vec<(String, usize, usize, usize)> = {
@@ -1097,7 +1323,18 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         .map_err(|_| "查询文本必须是 UTF-8".to_string())?;
                     let hits = {
                         let engine = read_engine(&shared);
-                        engine.search(&query, limit, threads)?
+                        match &shared.content {
+                            Some(content) => {
+                                let content_index = content.index_read();
+                                engine.search_with_content(
+                                    &query,
+                                    limit,
+                                    threads,
+                                    Some(&content_index),
+                                )?
+                            }
+                            None => engine.search(&query, limit, threads)?,
+                        }
                     };
                     shared.queries.fetch_add(1, Ordering::Relaxed);
                     writeln!(writer, "OK {}", hits.len()).map_err(|error| error.to_string())?;
@@ -1136,6 +1373,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 "SHUTDOWN" => {
                     writeln!(writer, "OK shutdown").map_err(|error| error.to_string())?;
                     writer.flush().map_err(|error| error.to_string())?;
+                    let _ = fs::remove_file(&shared.socket_path);
                     process::exit(0);
                 }
                 other => {
@@ -1155,6 +1393,12 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
 
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = env::args().skip(1).collect();
+        if args.iter().any(|argument| argument == "--content-worker") {
+            if args.iter().any(|argument| argument != "--content-worker") {
+                return Err("--content-worker 是内部参数，不能和其他参数一起使用".to_string());
+            }
+            return ksearch::content::run_worker();
+        }
         if args.iter().any(|argument| argument == "--help" || argument == "-h") {
             print!("{}", USAGE);
             return Ok(());
@@ -1179,6 +1423,20 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         }
 
         let options = parse_options(&args)?;
+        if let Some(config) = &options.content {
+            for dir in &config.dirs {
+                if !options
+                    .roots
+                    .iter()
+                    .any(|root| dir == root || dir.starts_with(root))
+                {
+                    eprintln!(
+                        "[ksearchd] 警告: 内容目录 {} 不在普通索引根目录内，内容命中不会出现在 search 结果中（可用 content 命令单独查询）",
+                        dir.display()
+                    );
+                }
+            }
+        }
         fs::create_dir_all(&options.data_dir)
             .map_err(|error| format!("无法创建数据目录 {}: {}", options.data_dir.display(), error))?;
         let data_dir = fs::canonicalize(&options.data_dir)
@@ -1263,6 +1521,10 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         for list in load_persisted_lists(&data_dir) {
             engine.add_list(list);
         }
+        let content_service = options
+            .content
+            .as_ref()
+            .map(|config| ContentService::load(config.clone(), data_dir.clone()));
         let shared = Arc::new(Shared {
             roots: options.roots.clone(),
             data_dir: data_dir.clone(),
@@ -1283,6 +1545,8 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             http_bind: http_bind_text.clone(),
             http_token_required,
             http_allow_remote: options.http_allow_remote,
+            content: content_service.clone(),
+            socket_path: options.socket.clone(),
             started: Instant::now(),
         });
 
@@ -1319,6 +1583,14 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         let periodic = options.periodic_reindex_secs;
         let reconcile_interval = options.reconcile_interval_secs;
         thread::spawn(move || watcher.run(watcher_shared, periodic, reconcile_interval));
+        if let Some(service) = content_service {
+            eprintln!(
+                "[ksearchd] content search enabled: dirs={} types={}",
+                service.config.dirs.len(),
+                service.config.types.join(",")
+            );
+            ContentService::spawn_manager(service);
+        }
 
         let listener = UnixListener::bind(&options.socket)
             .map_err(|error| format!("无法监听 {}: {}", options.socket.display(), error))?;

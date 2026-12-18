@@ -1,5 +1,7 @@
 pub mod api;
 pub mod config;
+pub mod content;
+pub mod content_extract;
 pub mod dirstate;
 pub mod efu;
 pub mod engine;
