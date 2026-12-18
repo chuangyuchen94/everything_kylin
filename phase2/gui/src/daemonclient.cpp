@@ -210,10 +210,14 @@ bool DaemonClient::shutdown(QString *error) const
     return false;
 }
 
-bool DaemonClient::preview(const QString &path, QString *text, QString *error) const
+bool DaemonClient::preview(const QString &path, const QString &query, QString *text, QString *error) const
 {
     text->clear();
-    const QByteArray request = QByteArrayLiteral("PREVIEW ") + hexEncode(QFile::encodeName(path));
+    QByteArray request = QByteArrayLiteral("PREVIEW ") + hexEncode(QFile::encodeName(path));
+    if (!query.trimmed().isEmpty()) {
+        request += ' ';
+        request += hexEncode(query.toUtf8());
+    }
     QByteArray response;
     if (!exchange(request, &response, error)) {
         return false;
@@ -243,6 +247,27 @@ bool DaemonClient::preview(const QString &path, QString *text, QString *error) c
         }
     }
     if (error) *error = QStringLiteral("守护进程预览响应不完整");
+    return false;
+}
+
+bool DaemonClient::contentReset(QString *error) const
+{
+    QByteArray response;
+    if (!exchange(QByteArrayLiteral("CONTENT_RESET"), &response, error)) {
+        return false;
+    }
+    const QList<QByteArray> lines = response.split('\n');
+    for (const QByteArray &rawLine : lines) {
+        const QByteArray line = rawLine.trimmed();
+        if (line.startsWith("ERR ")) {
+            if (error) *error = QString::fromUtf8(line.mid(4));
+            return false;
+        }
+        if (line.startsWith("OK")) {
+            return true;
+        }
+    }
+    if (error) *error = QStringLiteral("守护进程重置响应不完整");
     return false;
 }
 

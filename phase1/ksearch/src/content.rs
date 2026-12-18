@@ -603,6 +603,83 @@ impl ContentIndex {
         matches
     }
 
+    pub fn preview_text(&self, path: &[u8], content_queries: &[String], max_chars: usize) -> Option<String> {
+        let id = *self.by_path.get(path)?;
+        let doc = self.docs.get(id as usize)?.as_ref()?;
+        if !matches!(doc.status, DocStatus::Indexed) || doc.text.is_empty() {
+            return None;
+        }
+        let text = &doc.text;
+        let mut highlight: Option<(usize, usize, String)> = None;
+        for raw_query in content_queries {
+            let query_norm = normalize_text(raw_query);
+            if query_norm.is_empty() {
+                continue;
+            }
+            let mut candidates: Vec<(usize, String)> = Vec::new();
+            if let Some(position) = text.find(&query_norm) {
+                candidates.push((position, query_norm.clone()));
+            } else {
+                let (tokens, _) = tokenize_internal(&query_norm);
+                for (token, _) in tokens {
+                    if let Some(position) = text.find(&token) {
+                        candidates.push((position, token));
+                        break;
+                    }
+                }
+            }
+            for (position, needle) in candidates {
+                let better = highlight
+                    .as_ref()
+                    .map(|(best_pos, _, _)| position < *best_pos)
+                    .unwrap_or(true);
+                if better {
+                    highlight = Some((position, needle.len(), needle));
+                }
+            }
+        }
+        if highlight.is_none() {
+            let total_chars = text.chars().count();
+            let mut head: String = text.chars().take(max_chars).collect();
+            if total_chars > max_chars {
+                head.push('…');
+            }
+            return Some(head);
+        }
+        let (match_start, _, needle) = highlight.unwrap();
+        let start_char = text[..match_start].chars().count();
+        let total_chars = text.chars().count();
+        let start = start_char.saturating_sub(40);
+        let end = (start + max_chars).min(total_chars);
+        let window: String = text.chars().skip(start).take(end - start).collect();
+        let mut out = String::new();
+        if start > 0 {
+            out.push('…');
+        }
+        let mut cursor = 0usize;
+        if needle.is_empty() {
+            out.push_str(&window);
+        } else {
+            while cursor < window.len() {
+                if let Some(relative) = window[cursor..].find(&needle) {
+                    let position = cursor + relative;
+                    out.push_str(&window[cursor..position]);
+                    out.push('\u{1}');
+                    out.push_str(&window[position..position + needle.len()]);
+                    out.push('\u{2}');
+                    cursor = position + needle.len();
+                } else {
+                    out.push_str(&window[cursor..]);
+                    cursor = window.len();
+                }
+            }
+        }
+        if end < total_chars {
+            out.push('…');
+        }
+        Some(out)
+    }
+
     pub fn text_for_path(&self, path: &[u8], max_chars: usize) -> Option<String> {
         let id = *self.by_path.get(path)?;
         let doc = self.docs.get(id as usize)?.as_ref()?;
@@ -1095,6 +1172,15 @@ impl ContentService {
 
     pub fn preview(&self, path: &[u8], max_chars: usize) -> Option<String> {
         self.index_read().text_for_path(path, max_chars)
+    }
+
+    pub fn preview_with_queries(
+        &self,
+        path: &[u8],
+        content_queries: &[String],
+        max_chars: usize,
+    ) -> Option<String> {
+        self.index_read().preview_text(path, content_queries, max_chars)
     }
 
     pub fn request_scan(&self) {
@@ -1603,6 +1689,22 @@ mod tests {
         let hits = index.search("年度预算报告", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, b"/many.txt");
+    }
+
+    #[test]
+    fn preview_marks_content_match_context() {
+        let mut index = ContentIndex::new();
+        insert(&mut index, "/p.txt", "前文 年度预算报告 项目计划 后文");
+        let marked = index
+            .preview_text(b"/p.txt", &["预算".to_string()], 200)
+            .unwrap();
+        assert!(marked.contains('\u{1}'), "marked={:?}", marked);
+        assert!(marked.contains("预算"));
+        assert!(marked.contains('\u{2}'));
+        let plain = index.preview_text(b"/p.txt", &[], 200).unwrap();
+        assert!(!plain.contains('\u{1}'));
+        assert!(plain.starts_with("前文"));
+        assert!(index.preview_text(b"/missing.txt", &[], 100).is_none());
     }
 
     #[test]

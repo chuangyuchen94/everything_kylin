@@ -184,34 +184,88 @@ bool setGuiAutostart(bool enabled, QString *error)
 {
     const QString path = guiAutostartPath();
     if (!enabled) {
-        if (QFileInfo::exists(path) && !QFile::remove(path)) {
+        if (QFileInfo::exists(path) && !QFileInfo(path).isDir() && !QFile::remove(path)) {
             if (error) *error = QStringLiteral("无法删除 %1").arg(path);
             return false;
         }
         return true;
     }
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        if (error) *error = QStringLiteral("无法创建自启动目录");
+    const QFileInfo targetInfo(path);
+    const QString parentPath = targetInfo.absolutePath();
+    const QFileInfo parentInfo(parentPath);
+    if (parentInfo.exists() && !parentInfo.isDir()) {
+        if (error) {
+            *error = QStringLiteral("路径 %1 已存在但不是目录").arg(parentPath);
+        }
         return false;
     }
+    if (!QDir().mkpath(parentPath)) {
+        if (error) *error = QStringLiteral("无法创建自启动目录：%1").arg(parentPath);
+        return false;
+    }
+    if (!QFileInfo(parentPath).isWritable()) {
+        // 如果是当前用户拥有的目录但缺少写权限，尝试补上属主写/执行权限。
+        QFile::setPermissions(parentPath,
+                              QFileInfo(parentPath).permissions()
+                                  | QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                  | QFileDevice::ExeOwner);
+    }
+    if (targetInfo.exists() && targetInfo.isDir()) {
+        if (error) {
+            *error = QStringLiteral("目标路径已存在且是目录：%1").arg(path);
+        }
+        return false;
+    }
+
     const QString executable = desktopExecEscape(QCoreApplication::applicationFilePath());
+    const QString content =
+        QStringLiteral("[Desktop Entry]\n"
+                       "Type=Application\n"
+                       "Name=Kylin Search\n"
+                       "Comment=Kylin file search\n"
+                       "Exec=\"%1\" --hidden\n"
+                       "Terminal=false\n"
+                       "X-GNOME-Autostart-enabled=true\n")
+            .arg(executable);
+
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error) *error = QStringLiteral("无法写入 %1").arg(path);
+        const QString firstError = file.errorString();
+        // 少数环境下已存在文件/权限状态会让 QSaveFile 无法准备临时文件；尝试清理旧文件后重试。
+        if (targetInfo.exists() && targetInfo.isFile()) {
+            QFile::remove(path);
+        }
+        QSaveFile retry(path);
+        if (retry.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            const QByteArray bytes = content.toUtf8();
+            if (retry.write(bytes) == bytes.size() && retry.commit()) {
+                return true;
+            }
+        }
+        QFile direct(path);
+        if (direct.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            const QByteArray bytes = content.toUtf8();
+            if (direct.write(bytes) == bytes.size()) {
+                direct.flush();
+                direct.close();
+                return true;
+            }
+        }
+        if (error) {
+            *error = QStringLiteral("无法写入 %1（%2；目录可写=%3）")
+                         .arg(path,
+                              direct.errorString().isEmpty() ? firstError : direct.errorString(),
+                              QFileInfo(parentPath).isWritable() ? QStringLiteral("是")
+                                                                 : QStringLiteral("否"));
+        }
         return false;
     }
     QTextStream out(&file);
     out.setCodec("UTF-8");
-    out << "[Desktop Entry]\n"
-        << "Type=Application\n"
-        << "Name=Kylin Search\n"
-        << "Comment=Kylin file search\n"
-        << "Exec=\"" << executable << "\" --hidden\n"
-        << "Terminal=false\n"
-        << "X-GNOME-Autostart-enabled=true\n";
+    out << content;
     out.flush();
     if (!file.commit()) {
-        if (error) *error = QStringLiteral("写入 %1 失败").arg(path);
+        if (error) *error = QStringLiteral("写入 %1 失败：%2").arg(path, file.errorString());
         return false;
     }
     return true;

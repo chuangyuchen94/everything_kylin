@@ -75,6 +75,11 @@ private slots:
     void showProperties();
     void moveSelectedToTrash();
     void deleteSelectedPermanently();
+    void manageSavedSearches();
+    void showDiagnostics();
+    void resetContentIndex();
+    void openConfigDirectory();
+    void openDataDirectory();
     void openSelected();
     void revealSelected();
     void copySelectedPath();
@@ -102,6 +107,7 @@ private:
     QString effectiveQuery() const;
     QStringList filterTokens() const;
     void refreshAfterMutation();
+    QVector<int> selectedRows() const;
     int selectedRow() const;
     void openPath(const QString &path);
     void revealPath(const QString &path);

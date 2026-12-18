@@ -1165,15 +1165,32 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     }
                 }
                 "PREVIEW" => {
-                    if parts.len() != 2 {
-                        return Err("用法: PREVIEW <hex-path>".to_string());
+                    if parts.len() != 2 && parts.len() != 3 {
+                        return Err("用法: PREVIEW <hex-path> [<hex-query>]".to_string());
                     }
                     let path = hex_decode(parts[1])?;
                     let content = match &shared.content {
                         Some(value) => value,
                         None => return Err("内容索引未启用".to_string()),
                     };
-                    match content.preview(&path, 1600) {
+                    let mut content_queries: Vec<String> = Vec::new();
+                    if parts.len() == 3 {
+                        if let Ok(query_bytes) = hex_decode(parts[2]) {
+                            if let Ok(query_text) = String::from_utf8(query_bytes) {
+                                if let Ok(parsed) = ksearch::query::parse_query_full(&query_text) {
+                                    if let Ok(prepared) = ksearch::query::PreparedQuery::new(parsed) {
+                                        content_queries = prepared.content_queries().to_vec();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let preview = if content_queries.is_empty() {
+                        content.preview(&path, 1600)
+                    } else {
+                        content.preview_with_queries(&path, &content_queries, 1600)
+                    };
+                    match preview {
                         Some(text) => {
                             writeln!(writer, "OK {}", hex_encode(text.as_bytes()))
                                 .map_err(|error| error.to_string())?;

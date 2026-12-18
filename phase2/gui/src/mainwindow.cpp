@@ -12,6 +12,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDate>
+#include <QDialog>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -38,6 +39,7 @@
 #include <QRegExp>
 #include <QSignalBlocker>
 #include <QSaveFile>
+#include <QSet>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QThread>
@@ -193,6 +195,40 @@ QString sourceLabel(const SearchResult &result)
     return QStringLiteral("基础");
 }
 
+QString configuredDataDir(const QString &configPath)
+{
+    AppConfig config;
+    loadAppConfig(configPath, &config);
+    for (const QString &rawLine : config.generalLines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')) || line.startsWith(QLatin1Char(';'))) {
+            continue;
+        }
+        const int equals = line.indexOf(QLatin1Char('='));
+        if (equals <= 0) {
+            continue;
+        }
+        const QString key = line.left(equals).trimmed().toLower();
+        if (key != QStringLiteral("data_dir")) {
+            continue;
+        }
+        QString value = line.mid(equals + 1).trimmed();
+        if (value.size() >= 2
+            && ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"')))
+                || (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
+            value = value.mid(1, value.size() - 2);
+        }
+        if (!value.isEmpty()) {
+            return expandUserPath(value);
+        }
+    }
+    const QByteArray xdgData = qgetenv("XDG_DATA_HOME");
+    if (!xdgData.isEmpty()) {
+        return QString::fromLocal8Bit(xdgData) + QStringLiteral("/kylin-search");
+    }
+    return QDir::homePath() + QStringLiteral("/.local/share/kylin-search");
+}
+
 QString historyFilePath()
 {
     const QByteArray overridePath = qgetenv("KSEARCH_HISTORY_FILE");
@@ -324,20 +360,31 @@ public:
         if (indexes.isEmpty()) {
             return nullptr;
         }
-        const int row = indexes.first().row();
-        QStandardItem *item = this->item(row, 0);
-        if (!item) {
-            return nullptr;
-        }
-        const QString path = item->data(Qt::UserRole).toString();
-        if (path.isEmpty()) {
-            return nullptr;
-        }
         QList<QUrl> urls;
-        urls.append(QUrl::fromLocalFile(path));
+        QStringList paths;
+        QSet<int> rows;
+        for (const QModelIndex &index : indexes) {
+            const int row = index.row();
+            if (row < 0 || rows.contains(row)) {
+                continue;
+            }
+            rows.insert(row);
+            QStandardItem *item = this->item(row, 0);
+            if (!item) {
+                continue;
+            }
+            const QString path = item->data(Qt::UserRole).toString();
+            if (!path.isEmpty()) {
+                urls.append(QUrl::fromLocalFile(path));
+                paths.append(path);
+            }
+        }
+        if (urls.isEmpty()) {
+            return nullptr;
+        }
         QMimeData *mime = new QMimeData();
         mime->setUrls(urls);
-        mime->setText(path);
+        mime->setText(paths.join(QLatin1Char('\n')));
         return mime;
     }
 };
@@ -512,7 +559,7 @@ void MainWindow::buildUi()
     m_table = new QTableView(contentSplitter);
     m_table->setModel(m_model);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setAlternatingRowColors(true);
     m_table->setShowGrid(false);
@@ -576,6 +623,8 @@ void MainWindow::buildUi()
     connect(m_table, &QTableView::customContextMenuRequested, this, &MainWindow::onContextMenu);
     connect(m_table->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
             [this](const QModelIndex &, const QModelIndex &) { updatePreview(); });
+    connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection &, const QItemSelection &) { updatePreview(); });
     connect(m_typeFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
             this, [this](int) { onFiltersChanged(); });
     connect(m_sizeFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
@@ -615,6 +664,12 @@ void MainWindow::buildMenus()
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_configWizardAction);
     buttonMenu->addAction(m_contentCoverageAction);
+    QMenu *maintenanceMenu = buttonMenu->addMenu(QStringLiteral("维护"));
+    maintenanceMenu->addAction(QStringLiteral("诊断状态…"), this, &MainWindow::showDiagnostics);
+    maintenanceMenu->addAction(QStringLiteral("重置内容索引…"), this, &MainWindow::resetContentIndex);
+    maintenanceMenu->addSeparator();
+    maintenanceMenu->addAction(QStringLiteral("打开配置目录"), this, &MainWindow::openConfigDirectory);
+    maintenanceMenu->addAction(QStringLiteral("打开数据目录"), this, &MainWindow::openDataDirectory);
     buttonMenu->addAction(m_autostartAction);
     buttonMenu->addSeparator();
     buttonMenu->addAction(m_quitAction);
@@ -805,6 +860,9 @@ void MainWindow::populateSavedMenu()
     }
     QAction *saveAction = m_savedMenu->addAction(QStringLiteral("保存当前搜索…"));
     connect(saveAction, &QAction::triggered, this, &MainWindow::saveCurrentSearch);
+    m_savedMenu->addSeparator();
+    QAction *manageAction = m_savedMenu->addAction(QStringLiteral("管理保存的搜索…"));
+    connect(manageAction, &QAction::triggered, this, &MainWindow::manageSavedSearches);
 }
 
 void MainWindow::saveCurrentSearch()
@@ -1207,14 +1265,41 @@ void MainWindow::updateMoreButton()
     m_moreButton->setEnabled(canLoadMore);
 }
 
+QVector<int> MainWindow::selectedRows() const
+{
+    QSet<int> uniqueRows;
+    if (m_table && m_table->selectionModel()) {
+        const QModelIndexList indexes = m_table->selectionModel()->selectedRows();
+        for (const QModelIndex &index : indexes) {
+            const int row = index.row();
+            if (row >= 0 && row < m_results.size()) {
+                uniqueRows.insert(row);
+            }
+        }
+    }
+    if (uniqueRows.isEmpty()) {
+        const QModelIndex index = m_table->currentIndex();
+        if (index.isValid()) {
+            const int row = index.row();
+            if (row >= 0 && row < m_results.size()) {
+                uniqueRows.insert(row);
+            }
+        }
+    }
+    QList<int> sorted = uniqueRows.values();
+    std::sort(sorted.begin(), sorted.end());
+    QVector<int> rows;
+    rows.reserve(sorted.size());
+    for (int row : sorted) {
+        rows.append(row);
+    }
+    return rows;
+}
+
 int MainWindow::selectedRow() const
 {
-    const QModelIndex index = m_table->currentIndex();
-    if (!index.isValid()) {
-        return -1;
-    }
-    const int row = index.row();
-    return (row >= 0 && row < m_results.size()) ? row : -1;
+    const QVector<int> rows = selectedRows();
+    return rows.isEmpty() ? -1 : rows.first();
 }
 
 void MainWindow::onDoubleClicked(const QModelIndex &index)
@@ -1227,54 +1312,74 @@ void MainWindow::onDoubleClicked(const QModelIndex &index)
 
 void MainWindow::onContextMenu(const QPoint &position)
 {
-    if (selectedRow() < 0) {
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         return;
     }
     QMenu menu(this);
-    menu.addAction(QStringLiteral("打开"), this, &MainWindow::openSelected);
-    menu.addAction(QStringLiteral("打开所在文件夹"), this, &MainWindow::revealSelected);
-    menu.addSeparator();
-    menu.addAction(QStringLiteral("复制路径"), this, &MainWindow::copySelectedPath);
-    menu.addAction(QStringLiteral("复制文件名"), this, &MainWindow::copySelectedName);
-    menu.addSeparator();
-    menu.addAction(QStringLiteral("属性"), this, &MainWindow::showProperties);
-    menu.addAction(QStringLiteral("移到回收站"), this, &MainWindow::moveSelectedToTrash);
-    menu.addAction(QStringLiteral("永久删除"), this, &MainWindow::deleteSelectedPermanently);
+    if (rows.size() == 1) {
+        menu.addAction(QStringLiteral("打开"), this, &MainWindow::openSelected);
+        menu.addAction(QStringLiteral("打开所在文件夹"), this, &MainWindow::revealSelected);
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("复制路径"), this, &MainWindow::copySelectedPath);
+        menu.addAction(QStringLiteral("复制文件名"), this, &MainWindow::copySelectedName);
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("属性"), this, &MainWindow::showProperties);
+        menu.addAction(QStringLiteral("移到回收站"), this, &MainWindow::moveSelectedToTrash);
+        menu.addAction(QStringLiteral("永久删除"), this, &MainWindow::deleteSelectedPermanently);
+    } else {
+        menu.addAction(QStringLiteral("复制 %1 个路径").arg(rows.size()), this, &MainWindow::copySelectedPath);
+        menu.addAction(QStringLiteral("复制 %1 个文件名").arg(rows.size()), this, &MainWindow::copySelectedName);
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("属性（%1 项）").arg(rows.size()), this, &MainWindow::showProperties);
+        menu.addAction(QStringLiteral("移到回收站（%1 项）").arg(rows.size()), this, &MainWindow::moveSelectedToTrash);
+        menu.addAction(QStringLiteral("永久删除（%1 项）").arg(rows.size()), this, &MainWindow::deleteSelectedPermanently);
+    }
     menu.exec(m_table->viewport()->mapToGlobal(position));
 }
 
 void MainWindow::openSelected()
 {
-    const int row = selectedRow();
-    if (row >= 0) {
-        openPath(m_results.at(row).path);
+    const QVector<int> rows = selectedRows();
+    if (rows.size() == 1) {
+        openPath(m_results.at(rows.first()).path);
     }
 }
 
 void MainWindow::revealSelected()
 {
-    const int row = selectedRow();
-    if (row >= 0) {
-        revealPath(m_results.at(row).path);
+    const QVector<int> rows = selectedRows();
+    if (rows.size() == 1) {
+        revealPath(m_results.at(rows.first()).path);
     }
 }
 
 void MainWindow::copySelectedPath()
 {
-    const int row = selectedRow();
-    if (row >= 0) {
-        QApplication::clipboard()->setText(m_results.at(row).path);
-        statusBar()->showMessage(QStringLiteral("已复制路径"), 2000);
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
+        return;
     }
+    QStringList paths;
+    for (int row : rows) {
+        paths.append(m_results.at(row).path);
+    }
+    QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+    statusBar()->showMessage(QStringLiteral("已复制 %1 个路径").arg(paths.size()), 2000);
 }
 
 void MainWindow::copySelectedName()
 {
-    const int row = selectedRow();
-    if (row >= 0) {
-        QApplication::clipboard()->setText(QFileInfo(m_results.at(row).path).fileName());
-        statusBar()->showMessage(QStringLiteral("已复制文件名"), 2000);
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
+        return;
     }
+    QStringList names;
+    for (int row : rows) {
+        names.append(QFileInfo(m_results.at(row).path).fileName());
+    }
+    QApplication::clipboard()->setText(names.join(QLatin1Char('\n')));
+    statusBar()->showMessage(QStringLiteral("已复制 %1 个文件名").arg(names.size()), 2000);
 }
 
 QStringList MainWindow::filterTokens() const
@@ -1447,44 +1552,74 @@ void MainWindow::updatePreview()
     if (!m_preview) {
         return;
     }
-    const int row = selectedRow();
-    if (row < 0) {
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         m_preview->clear();
         return;
     }
+    if (rows.size() > 1) {
+        m_preview->setPlainText(QStringLiteral("已选择 %1 项。\n\n右键可批量复制路径/文件名、移到回收站、永久删除。").arg(rows.size()));
+        return;
+    }
+    const int row = rows.first();
     const SearchResult &result = m_results.at(row);
     const QFileInfo info(result.path);
-    QString text;
-    text += QStringLiteral("名称：%1\n").arg(info.fileName());
-    text += QStringLiteral("路径：%1\n").arg(result.path);
-    text += QStringLiteral("类型：%1\n").arg(result.isDir ? QStringLiteral("目录") : QStringLiteral("文件"));
-    text += QStringLiteral("大小：%1\n").arg(result.isDir ? QStringLiteral("-") : humanSize(result.size));
-    text += QStringLiteral("修改时间：%1\n").arg(result.isDir ? QStringLiteral("-") : formatTime(result.mtimeNs));
-    text += QStringLiteral("来源：%1\n").arg(sourceLabel(result));
+    QString meta;
+    meta += QStringLiteral("<b>名称：</b>%1<br>").arg(info.fileName().toHtmlEscaped());
+    meta += QStringLiteral("<b>路径：</b>%1<br>").arg(result.path.toHtmlEscaped());
+    meta += QStringLiteral("<b>类型：</b>%1<br>").arg(result.isDir ? QStringLiteral("目录") : QStringLiteral("文件"));
+    meta += QStringLiteral("<b>大小：</b>%1<br>").arg(result.isDir ? QStringLiteral("-") : humanSize(result.size));
+    meta += QStringLiteral("<b>修改时间：</b>%1<br>").arg(result.isDir ? QStringLiteral("-") : formatTime(result.mtimeNs));
+    meta += QStringLiteral("<b>来源：</b>%1<br>").arg(sourceLabel(result));
     if (!result.isDir) {
         QString content;
         QString error;
-        if (m_client->preview(result.path, &content, &error)) {
+        if (m_client->preview(result.path, effectiveQuery(), &content, &error)) {
             if (!content.isEmpty()) {
-                text += QStringLiteral("\n内容摘要（归一化文本，最多显示 1600 字符）：\n");
-                text += content.left(1600);
+                QString snippetHtml = content.toHtmlEscaped();
+                snippetHtml.replace(QChar(1),
+                                    QStringLiteral("<span style=\"background-color:#ffe58f; color:#000;\">"));
+                snippetHtml.replace(QChar(2), QStringLiteral("</span>"));
+                meta += QStringLiteral("<br><b>内容摘要</b>（高亮为内容匹配项）：<br>");
+                meta += snippetHtml.left(20000);
             } else {
-                text += QStringLiteral("\n内容摘要：（空）");
+                meta += QStringLiteral("<br><b>内容摘要：</b>（空）");
             }
         } else {
-            text += QStringLiteral("\n内容摘要：未建立内容索引（仅文件名结果或该类型不支持）");
+            meta += QStringLiteral("<br><b>内容摘要：</b>未建立内容索引（仅文件名结果或该类型不支持）");
         }
     }
-    m_preview->setPlainText(text);
+    m_preview->setHtml(QStringLiteral("<div style=\"line-height:140%;\">%1</div>").arg(meta));
 }
 
 void MainWindow::showProperties()
 {
-    const int row = selectedRow();
-    if (row < 0) {
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         return;
     }
-    const SearchResult &result = m_results.at(row);
+    if (rows.size() > 1) {
+        QString text = QStringLiteral("已选择 %1 项：\n\n").arg(rows.size());
+        int shown = 0;
+        qint64 totalSize = 0;
+        for (int row : rows) {
+            const SearchResult &result = m_results.at(row);
+            if (!result.isDir) {
+                totalSize += result.size;
+            }
+            if (shown < 20) {
+                text += QStringLiteral("• %1\n").arg(result.path);
+                ++shown;
+            }
+        }
+        if (rows.size() > shown) {
+            text += QStringLiteral("… 以及另外 %1 项\n").arg(rows.size() - shown);
+        }
+        text += QStringLiteral("\n非目录文件索引大小合计：%1（%2 字节）").arg(humanSize(totalSize)).arg(totalSize);
+        QMessageBox::information(this, QStringLiteral("属性"), text);
+        return;
+    }
+    const SearchResult &result = m_results.at(rows.first());
     const QFileInfo info(result.path);
     QString text;
     text += QStringLiteral("名称：%1\n").arg(info.fileName());
@@ -1513,52 +1648,353 @@ void MainWindow::refreshAfterMutation()
 
 void MainWindow::moveSelectedToTrash()
 {
-    const int row = selectedRow();
-    if (row < 0) {
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         return;
     }
-    const QString path = m_results.at(row).path;
-    QString error;
-    if (!movePathToTrash(path, &error)) {
+    if (rows.size() > 1) {
+        const QMessageBox::StandardButton answer = QMessageBox::question(
+            this,
+            QStringLiteral("移到回收站"),
+            QStringLiteral("确定将选中的 %1 项移到回收站吗？").arg(rows.size()),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+    }
+    QStringList failures;
+    int moved = 0;
+    for (int row : rows) {
+        const QString path = m_results.at(row).path;
+        QString error;
+        if (movePathToTrash(path, &error)) {
+            ++moved;
+        } else {
+            failures.append(QStringLiteral("%1：%2").arg(path, error));
+        }
+    }
+    if (!failures.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("移到回收站"),
-                             QStringLiteral("无法移到回收站：%1\n%2").arg(path, error));
-        return;
+                             QStringLiteral("部分项目移到回收站失败：\n%1").arg(failures.join(QLatin1Char('\n'))));
     }
-    statusBar()->showMessage(QStringLiteral("已移到回收站：%1").arg(QFileInfo(path).fileName()), 3000);
-    refreshAfterMutation();
+    if (moved > 0) {
+        statusBar()->showMessage(QStringLiteral("已将 %1 项移到回收站").arg(moved), 3000);
+        refreshAfterMutation();
+    }
 }
 
 void MainWindow::deleteSelectedPermanently()
 {
-    const int row = selectedRow();
-    if (row < 0) {
+    const QVector<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         return;
     }
-    const QString path = m_results.at(row).path;
-    const QFileInfo info(path);
+    QStringList preview;
+    for (int i = 0; i < rows.size() && i < 6; ++i) {
+        preview.append(m_results.at(rows.at(i)).path);
+    }
+    if (rows.size() > preview.size()) {
+        preview.append(QStringLiteral("… 以及另外 %1 项").arg(rows.size() - preview.size()));
+    }
     const QMessageBox::StandardButton answer = QMessageBox::warning(
         this,
         QStringLiteral("永久删除"),
-        QStringLiteral("确定永久删除以下%1吗？此操作不可恢复：\n%2")
-            .arg(info.isDir() ? QStringLiteral("目录（包含其中所有内容）") : QStringLiteral("文件"), path),
+        QStringLiteral("确定永久删除选中的 %1 项吗？此操作不可恢复（目录会连同其中内容一起删除）：\n%2")
+            .arg(rows.size())
+            .arg(preview.join(QLatin1Char('\n'))),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
     if (answer != QMessageBox::Yes) {
         return;
     }
-    bool ok = false;
-    if (info.isDir()) {
-        ok = QDir(path).removeRecursively();
-    } else {
-        ok = QFile::remove(path);
+    QStringList failures;
+    int deleted = 0;
+    for (int row : rows) {
+        const QString path = m_results.at(row).path;
+        const QFileInfo info(path);
+        bool ok = false;
+        if (info.isDir()) {
+            ok = QDir(path).removeRecursively();
+        } else {
+            ok = QFile::remove(path);
+        }
+        if (ok) {
+            ++deleted;
+        } else {
+            failures.append(path);
+        }
     }
-    if (!ok) {
+    if (!failures.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("永久删除"),
-                             QStringLiteral("删除失败（权限不足或文件已不存在）：\n%1").arg(path));
+                             QStringLiteral("部分项目删除失败（权限不足或文件已不存在）：\n%1")
+                                 .arg(failures.join(QLatin1Char('\n'))));
+    }
+    if (deleted > 0) {
+        statusBar()->showMessage(QStringLiteral("已永久删除 %1 项").arg(deleted), 3000);
+        refreshAfterMutation();
+    }
+}
+
+void MainWindow::manageSavedSearches()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("管理保存的搜索"));
+    dialog.resize(560, 380);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *hint = new QLabel(QStringLiteral("双击或点击“执行”运行；可编辑查询、重命名或删除。"), &dialog);
+    layout->addWidget(hint);
+    auto *list = new QListWidget(&dialog);
+    layout->addWidget(list, 1);
+    auto *buttons = new QHBoxLayout();
+    auto *runButton = new QPushButton(QStringLiteral("执行"), &dialog);
+    auto *editButton = new QPushButton(QStringLiteral("编辑查询…"), &dialog);
+    auto *renameButton = new QPushButton(QStringLiteral("重命名…"), &dialog);
+    auto *deleteButton = new QPushButton(QStringLiteral("删除"), &dialog);
+    auto *closeButton = new QPushButton(QStringLiteral("关闭"), &dialog);
+    buttons->addWidget(runButton);
+    buttons->addWidget(editButton);
+    buttons->addWidget(renameButton);
+    buttons->addWidget(deleteButton);
+    buttons->addStretch(1);
+    buttons->addWidget(closeButton);
+    layout->addLayout(buttons);
+
+    QVector<SavedEntry> items = loadSavedSearches();
+    auto reload = [&]() {
+        const int keepRow = list->currentRow();
+        list->clear();
+        for (const SavedEntry &entry : items) {
+            auto *item = new QListWidgetItem(entry.name, list);
+            item->setToolTip(entry.query);
+        }
+        if (keepRow >= 0 && keepRow < list->count()) {
+            list->setCurrentRow(keepRow);
+        }
+    };
+    auto persist = [&]() {
+        if (!saveSavedSearches(items)) {
+            QMessageBox::warning(&dialog, QStringLiteral("保存搜索"),
+                                 QStringLiteral("无法写入 %1").arg(savedSearchesPath()));
+            return false;
+        }
+        populateSavedMenu();
+        return true;
+    };
+    auto runCurrent = [&]() {
+        const int row = list->currentRow();
+        if (row < 0 || row >= items.size()) {
+            return;
+        }
+        const QString query = items.at(row).query;
+        dialog.accept();
+        setQueryAndRun(query);
+    };
+    connect(list, &QListWidget::itemDoubleClicked, &dialog, [&](QListWidgetItem *) { runCurrent(); });
+    connect(runButton, &QPushButton::clicked, &dialog, runCurrent);
+    connect(editButton, &QPushButton::clicked, &dialog, [&]() {
+        const int row = list->currentRow();
+        if (row < 0 || row >= items.size()) {
+            return;
+        }
+        bool ok = false;
+        const QString query = QInputDialog::getText(&dialog, QStringLiteral("编辑查询"),
+                                                    QStringLiteral("查询表达式："), QLineEdit::Normal,
+                                                    items.at(row).query, &ok).trimmed();
+        if (!ok || query.isEmpty()) {
+            return;
+        }
+        items[row].query = query;
+        if (persist()) {
+            reload();
+        }
+    });
+    connect(renameButton, &QPushButton::clicked, &dialog, [&]() {
+        const int row = list->currentRow();
+        if (row < 0 || row >= items.size()) {
+            return;
+        }
+        bool ok = false;
+        QString name = QInputDialog::getText(&dialog, QStringLiteral("重命名"),
+                                             QStringLiteral("名称："), QLineEdit::Normal,
+                                             items.at(row).name, &ok).trimmed();
+        if (!ok || name.isEmpty()) {
+            return;
+        }
+        if (name.size() > 128 || name.contains(QRegExp(QStringLiteral("[\\x00-\\x1f]")))) {
+            QMessageBox::warning(&dialog, QStringLiteral("重命名"), QStringLiteral("名称不合法"));
+            return;
+        }
+        for (int i = 0; i < items.size(); ++i) {
+            if (i != row && items.at(i).name == name) {
+                QMessageBox::warning(&dialog, QStringLiteral("重命名"),
+                                     QStringLiteral("已存在同名保存的搜索：%1").arg(name));
+                return;
+            }
+        }
+        items[row].name = name;
+        if (persist()) {
+            reload();
+        }
+    });
+    connect(deleteButton, &QPushButton::clicked, &dialog, [&]() {
+        const int row = list->currentRow();
+        if (row < 0 || row >= items.size()) {
+            return;
+        }
+        const QMessageBox::StandardButton answer = QMessageBox::question(
+            &dialog, QStringLiteral("删除保存的搜索"),
+            QStringLiteral("确定删除“%1”吗？").arg(items.at(row).name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+        items.removeAt(row);
+        if (persist()) {
+            reload();
+        }
+    });
+    connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::accept);
+    reload();
+    dialog.exec();
+}
+
+void MainWindow::showDiagnostics()
+{
+    QStringList lines;
+    QString error;
+    if (!m_client->status(&lines, &error)) {
+        QMessageBox::warning(this, QStringLiteral("诊断状态"),
+                             QStringLiteral("无法读取守护进程状态：%1").arg(error));
         return;
     }
-    statusBar()->showMessage(QStringLiteral("已永久删除：%1").arg(info.fileName()), 3000);
-    refreshAfterMutation();
+    QMap<QString, QString> values;
+    for (const QString &line : lines) {
+        if (line.startsWith(QStringLiteral("root["))
+            || line.startsWith(QStringLiteral("list["))
+            || line.startsWith(QStringLiteral("content_dir["))
+            || line.startsWith(QStringLiteral("content_error["))
+            || line.startsWith(QStringLiteral("content_skip["))) {
+            continue;
+        }
+        const int separator = line.indexOf(QLatin1Char('='));
+        if (separator > 0) {
+            values.insert(line.left(separator), line.mid(separator + 1));
+        }
+    }
+    const auto num = [&](const QString &key) -> qint64 {
+        return values.value(key).toLongLong();
+    };
+    const auto text = [&](const QString &key, const QString &fallback = QStringLiteral("-")) -> QString {
+        const QString value = values.value(key);
+        return value.isEmpty() ? fallback : value;
+    };
+    QStringList report;
+    report << QStringLiteral("守护进程：可达");
+    report << QStringLiteral("版本：%1（protocol %2）").arg(text(QStringLiteral("daemon_version")), text(QStringLiteral("protocol")));
+    report << QStringLiteral("文件名索引：根目录 %1 个，基础文件 %2，段 %3，索引 %4 字节")
+                  .arg(num(QStringLiteral("roots")))
+                  .arg(num(QStringLiteral("base_files")))
+                  .arg(num(QStringLiteral("base_segments")))
+                  .arg(num(QStringLiteral("base_bytes")));
+    report << QStringLiteral("快照 generation=%1，重建中=%2，暂停=%3，重建次数=%4，重建失败=%5")
+                  .arg(num(QStringLiteral("generation")))
+                  .arg(text(QStringLiteral("rebuilding"), QStringLiteral("false")))
+                  .arg(text(QStringLiteral("paused"), QStringLiteral("false")))
+                  .arg(num(QStringLiteral("reindex_count")))
+                  .arg(num(QStringLiteral("reindex_failures")));
+    report << QStringLiteral("查询次数：%1，运行时间：%2 秒")
+                  .arg(num(QStringLiteral("queries")))
+                  .arg(num(QStringLiteral("uptime_secs")));
+    if (text(QStringLiteral("content_enabled"), QStringLiteral("false")) == QStringLiteral("true")) {
+        report << QStringLiteral("内容搜索：开启，目录 %1 个，已索引 %2，解析失败 %3，跳过 %4，配额 %5/%6 字节，扫描中=%7")
+                      .arg(num(QStringLiteral("content_dir_count")))
+                      .arg(num(QStringLiteral("content_indexed")))
+                      .arg(num(QStringLiteral("content_errors")))
+                      .arg(num(QStringLiteral("content_skipped")))
+                      .arg(num(QStringLiteral("content_used_bytes")))
+                      .arg(num(QStringLiteral("content_quota_bytes")))
+                      .arg(text(QStringLiteral("content_scanning"), QStringLiteral("false")));
+    } else {
+        report << QStringLiteral("内容搜索：关闭");
+    }
+    QStringList warnings;
+    if (text(QStringLiteral("paused")) == QStringLiteral("true")) {
+        warnings << QStringLiteral("索引处于暂停状态");
+    }
+    if (text(QStringLiteral("rebuilding")) == QStringLiteral("true")) {
+        warnings << QStringLiteral("索引正在重建");
+    }
+    if (num(QStringLiteral("reindex_failures")) > 0) {
+        warnings << QStringLiteral("有 %1 次重建失败").arg(num(QStringLiteral("reindex_failures")));
+    }
+    if (num(QStringLiteral("content_errors")) > 0) {
+        warnings << QStringLiteral("有 %1 个文件内容解析失败（可在“内容搜索覆盖范围…”查看原因）")
+                        .arg(num(QStringLiteral("content_errors")));
+    }
+    if (num(QStringLiteral("content_skipped")) > 0) {
+        warnings << QStringLiteral("有 %1 个文件因大小或配额被跳过（可在“内容搜索覆盖范围…”查看原因）")
+                        .arg(num(QStringLiteral("content_skipped")));
+    }
+    if (warnings.isEmpty()) {
+        report << QStringLiteral("警告：无");
+    } else {
+        report << QStringLiteral("警告：");
+        for (const QString &warning : warnings) {
+            report << QStringLiteral("  - %1").arg(warning);
+        }
+    }
+    QMessageBox::information(this, QStringLiteral("诊断状态"), report.join(QLatin1Char('\n')));
+}
+
+void MainWindow::resetContentIndex()
+{
+    const QMessageBox::StandardButton answer = QMessageBox::question(
+        this,
+        QStringLiteral("重置内容索引"),
+        QStringLiteral("将清空内容索引并重新扫描配置的内容目录（文件名索引不受影响）。\n\n确定继续吗？"),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+    QString error;
+    if (!m_client->contentReset(&error)) {
+        QMessageBox::warning(this, QStringLiteral("重置内容索引"), error);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("内容索引已重置，正在重新扫描…"), 5000);
+    if (!effectiveQuery().isEmpty()) {
+        requestQuery();
+    }
+}
+
+void MainWindow::openConfigDirectory()
+{
+    const QString directory = QFileInfo(configFilePath()).absolutePath();
+    if (!QDir().mkpath(directory)) {
+        QMessageBox::warning(this, QStringLiteral("打开配置目录"),
+                             QStringLiteral("无法创建目录：%1").arg(directory));
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) {
+        QMessageBox::information(this, QStringLiteral("打开配置目录"),
+                                 QStringLiteral("无法打开文件管理器，配置目录为：\n%1").arg(directory));
+    }
+}
+
+void MainWindow::openDataDirectory()
+{
+    const QString directory = configuredDataDir(configFilePath());
+    if (!QDir().mkpath(directory)) {
+        QMessageBox::warning(this, QStringLiteral("打开数据目录"),
+                             QStringLiteral("无法创建目录：%1").arg(directory));
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) {
+        QMessageBox::information(this, QStringLiteral("打开数据目录"),
+                                 QStringLiteral("无法打开文件管理器，数据目录为：\n%1").arg(directory));
+    }
 }
 
 void MainWindow::openPath(const QString &path)

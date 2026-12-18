@@ -248,7 +248,7 @@ ksearchctl unimport-efu 项目清单
 
 - **诊断命令**：`ksearchctl doctor` 输出守护进程可达性、版本、索引规模、快照 generation、重建失败、查询计数、内容索引统计和警告；`--json` 输出稳定结构。诊断结果只包含计数/状态，**不输出根目录路径、内容目录路径和文件名**；详细错误定位仍用 `content-status`（需要管理员自行查看原因）。
 - **内容索引重置**：`ksearchctl content-reset` 清空内存/磁盘内容索引并立即安排重扫；不影响文件名索引。
-- **预览协议**：Unix socket 新增 `PREVIEW <hex-path>`，返回已索引文档的归一化文本前部（最多 1600 字符）供界面预览面板显示；内容索引未启用或文件未索引时返回错误。
+- **预览协议**：Unix socket 新增 `PREVIEW <hex-path> [<hex-query>]`；带查询时解析其中的 `content:` 关键词，返回命中位置附近的归一化文本摘要并用 ``/`` 标记高亮区间（供界面转成高亮显示）；不带查询时返回归一化文本前部（最多 1600 字符）。内容索引未启用或文件未索引时返回错误。
 - **故障演练**：`tests/phase5_fault_drill_linux.sh` 覆盖 doctor 隐私检查、`content-reset`、损坏内容索引恢复、损坏基础快照回退重建、`kill -9` 后快照复用与启动对账/内容补齐。
 - **压测/浸泡**：`scripts/phase5/stress_test.py` 生成合成语料并输出构建/复用/查询/对账/内容扫描耗时、RSS 采样和浸泡结果；`scripts/phase5/README.md` 有用法。故障演练脚本也放在本目录 `tests/` 中。
 - 守护进程正常退出时删除自己的 socket 文件（避免旧 socket 文件残留导致重启等待竞态）。
@@ -267,7 +267,7 @@ ksearchctl unimport-efu 项目清单
 
 ## 协议和客户端
 
-Unix socket 行协议（`protocol=1`，`ksearchd` 0.7.0）：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.8.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
 - `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；
