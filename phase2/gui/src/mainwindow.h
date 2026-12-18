@@ -127,6 +127,7 @@ private:
     QListWidget *m_historyList = nullptr;
     QLabel *m_status = nullptr;
     QTimer *m_debounce = nullptr;
+    QTimer *m_historyTimer = nullptr;
     QTimer *m_daemonPollTimer = nullptr;
     QToolButton *m_menuButton = nullptr;
     QToolButton *m_moreButton = nullptr;

@@ -604,6 +604,22 @@ void MainWindow::buildUi()
     m_debounce->setSingleShot(true);
     m_debounce->setInterval(60);
     connect(m_debounce, &QTimer::timeout, this, &MainWindow::requestQuery);
+    m_historyTimer = new QTimer(this);
+    m_historyTimer->setSingleShot(true);
+    m_historyTimer->setInterval(1200);
+    connect(m_historyTimer, &QTimer::timeout, this, [this]() {
+        const QString raw = m_search->text().trimmed();
+        if (!raw.isEmpty()) {
+            addHistoryEntry(raw);
+        }
+    });
+    connect(m_search, &QLineEdit::textEdited, this, [this](const QString &text) {
+        if (text.trimmed().isEmpty()) {
+            m_historyTimer->stop();
+        } else {
+            m_historyTimer->start();
+        }
+    });
     connect(m_search, &QLineEdit::textChanged, this, [this]() {
         m_requestedLimit = kInitialResults;
         if (effectiveQuery().isEmpty()) {
@@ -615,6 +631,10 @@ void MainWindow::buildUi()
     });
     connect(m_search, &QLineEdit::returnPressed, this, [this]() {
         m_debounce->stop();
+        if (m_historyTimer) {
+            m_historyTimer->stop();
+        }
+        addHistoryEntry(m_search->text().trimmed());
         requestQuery();
     });
     connect(m_moreButton, &QToolButton::clicked, this, &MainWindow::loadMore);
@@ -952,6 +972,12 @@ void MainWindow::setQueryAndRun(const QString &pattern)
     resetFilterControls();
     m_search->setText(pattern);
     m_debounce->stop();
+    if (m_historyTimer) {
+        m_historyTimer->stop();
+    }
+    if (!pattern.trimmed().isEmpty()) {
+        addHistoryEntry(pattern.trimmed());
+    }
     m_requestedLimit = kInitialResults;
     runQuery();
 }
@@ -962,6 +988,9 @@ void MainWindow::setQueryAsync(const QString &pattern)
     resetFilterControls();
     m_search->setText(pattern);
     m_debounce->stop();
+    if (m_historyTimer) {
+        m_historyTimer->stop();
+    }
     m_requestedLimit = kInitialResults;
     requestQuery();
 }
@@ -1023,10 +1052,6 @@ void MainWindow::runQuery()
 void MainWindow::requestQuery()
 {
     ++m_latestSequence;
-    const QString rawText = m_search->text().trimmed();
-    if (!rawText.isEmpty()) {
-        addHistoryEntry(rawText);
-    }
     m_pendingQuery = effectiveQuery();
     m_pending = true;
     dispatchPending();
@@ -1554,6 +1579,9 @@ void MainWindow::onHistoryClicked(QListWidgetItem *item)
 
 void MainWindow::clearHistory()
 {
+    if (m_historyTimer) {
+        m_historyTimer->stop();
+    }
     if (saveHistory(QStringList())) {
         refreshHistoryList();
         statusBar()->showMessage(QStringLiteral("已清空搜索历史"), 2000);
