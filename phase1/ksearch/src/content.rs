@@ -1,6 +1,6 @@
 use crate::content_extract;
 use crate::protocol::{hex_decode, hex_encode, one_line};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -11,10 +11,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 pub const CONTENT_INDEX_MAGIC: &[u8; 8] = b"KSCONT01";
-pub const CONTENT_INDEX_VERSION: u32 = 1;
+pub const CONTENT_INDEX_VERSION: u32 = 2;
 const MAX_DOC_TEXT_BYTES: usize = 512 * 1024;
 const MAX_DOC_TOKENS: usize = 100_000;
 const MAX_LOADED_DOCS: u32 = 5_000_000;
@@ -30,6 +31,9 @@ pub struct ContentConfig {
     pub parse_timeout_secs: u64,
     pub scan_interval_secs: u64,
     pub worker_memory_mb: u64,
+    pub workers: usize,
+    pub worker_nice: u64,
+    pub throttle_ms: u64,
 }
 
 impl Default for ContentConfig {
@@ -46,6 +50,9 @@ impl Default for ContentConfig {
             parse_timeout_secs: 10,
             scan_interval_secs: 60,
             worker_memory_mb: 256,
+            workers: 2,
+            worker_nice: 10,
+            throttle_ms: 0,
         }
     }
 }
@@ -166,6 +173,47 @@ pub fn tokenize_positions(text: &str) -> Vec<(String, u32)> {
     tokenize_internal(text).0
 }
 
+fn unigram_positions(text: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        if is_cjk(ch) {
+            out.push((ch.to_string(), index.min(u32::MAX as usize) as u32));
+        }
+    }
+    out
+}
+
+fn wildcard_regex(pattern: &str) -> Option<Regex> {
+    let mut expression = String::from("(?s)");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => expression.push_str(".*"),
+            '?' => expression.push('.'),
+            other => expression.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    Regex::new(&expression).ok()
+}
+
+fn parse_proximity(raw: &str) -> Option<(String, u32)> {
+    let trimmed = raw.trim();
+    let tilde = trimmed.rfind('~')?;
+    let slop_text = &trimmed[tilde + 1..];
+    if slop_text.is_empty() || !slop_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let slop: u32 = slop_text.parse().ok()?;
+    let prefix = trimmed[..tilde].trim();
+    if prefix.len() >= 2 && prefix.starts_with('"') && prefix.ends_with('"') {
+        let inner = &prefix[1..prefix.len() - 1];
+        let normalized = normalize_text(inner);
+        if !normalized.is_empty() {
+            return Some((normalized, slop.min(1000)));
+        }
+    }
+    None
+}
+
 fn tokenize_capped(text: &str) -> (Vec<(String, u32)>, bool) {
     let mut tokens = tokenize_positions(text);
     if tokens.len() > MAX_DOC_TOKENS {
@@ -268,6 +316,7 @@ pub struct ContentIndex {
     docs: Vec<Option<ContentDoc>>,
     by_path: HashMap<Vec<u8>, u64>,
     postings: HashMap<String, HashMap<u64, Vec<u32>>>,
+    unigrams: HashMap<String, HashMap<u64, Vec<u32>>>,
     used_bytes: u64,
 }
 
@@ -352,6 +401,21 @@ impl ContentIndex {
                     self.postings.remove(&term);
                 }
             }
+            let chars: HashSet<String> = unigram_positions(&doc.text)
+                .into_iter()
+                .map(|(ch, _)| ch)
+                .collect();
+            for ch in chars {
+                let empty = if let Some(map) = self.unigrams.get_mut(&ch) {
+                    map.remove(&id);
+                    map.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.unigrams.remove(&ch);
+                }
+            }
         }
         self.by_path.remove(&doc.path);
         self.used_bytes = self.used_bytes.saturating_sub(doc.cost);
@@ -424,6 +488,14 @@ impl ContentIndex {
                 .or_default()
                 .push(*position);
         }
+        for (ch, position) in unigram_positions(&text) {
+            self.unigrams
+                .entry(ch)
+                .or_default()
+                .entry(id)
+                .or_default()
+                .push(position);
+        }
         self.by_path.insert(path.clone(), id);
         self.docs.push(Some(ContentDoc {
             path,
@@ -462,29 +534,105 @@ impl ContentIndex {
         cost
     }
 
-    fn matching_docs(&self, query: &str) -> Vec<(u64, f64)> {
-        let query_norm = normalize_text(query);
-        if query_norm.is_empty() {
-            return Vec::new();
-        }
-        let (token_positions, has_single_cjk) = tokenize_internal(&query_norm);
-        if has_single_cjk || token_positions.is_empty() {
-            let mut matches = Vec::new();
-            for (id, slot) in self.docs.iter().enumerate() {
-                if let Some(doc) = slot {
-                    if matches!(doc.status, DocStatus::Indexed) {
-                        let occurrences = count_occurrences(&doc.text, &query_norm);
-                        if occurrences > 0 {
-                            let length_factor = 1.0 + (doc.text.len() as f64) / 50_000.0;
-                            let score = occurrences as f64 * 6.0 / length_factor;
-                            matches.push((id as u64, score));
-                        }
+    fn scan_regex(&self, regex: &Regex) -> Vec<(u64, f64)> {
+        let mut matches = Vec::new();
+        for (id, slot) in self.docs.iter().enumerate() {
+            if let Some(doc) = slot {
+                if matches!(doc.status, DocStatus::Indexed) {
+                    let count = regex.find_iter(&doc.text).count();
+                    if count > 0 {
+                        let length_factor = 1.0 + (doc.text.len() as f64) / 50_000.0;
+                        let score = count as f64 * 6.0 / length_factor;
+                        matches.push((id as u64, score));
                     }
                 }
             }
-            return matches;
         }
-        let tokens: Vec<String> = token_positions.into_iter().map(|(token, _)| token).collect();
+        matches
+    }
+
+    fn scan_substring(&self, needle: &str) -> Vec<(u64, f64)> {
+        let mut matches = Vec::new();
+        for (id, slot) in self.docs.iter().enumerate() {
+            if let Some(doc) = slot {
+                if matches!(doc.status, DocStatus::Indexed) {
+                    let occurrences = count_occurrences(&doc.text, needle);
+                    if occurrences > 0 {
+                        let length_factor = 1.0 + (doc.text.len() as f64) / 50_000.0;
+                        let score = occurrences as f64 * 6.0 / length_factor;
+                        matches.push((id as u64, score));
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    fn matching_docs(&self, query: &str) -> Vec<(u64, f64)> {
+        let raw_trim = query.trim();
+        if raw_trim.is_empty() {
+            return Vec::new();
+        }
+        let lower_raw = raw_trim.to_ascii_lowercase();
+        if lower_raw.starts_with("regex:") || lower_raw.starts_with("re:") {
+            let pattern = if lower_raw.starts_with("regex:") {
+                &raw_trim[6..]
+            } else {
+                &raw_trim[3..]
+            };
+            let regex = match Regex::new(pattern) {
+                Ok(value) => value,
+                Err(_) => return Vec::new(),
+            };
+            return self.scan_regex(&regex);
+        }
+        let query_norm = normalize_text(raw_trim);
+        if query_norm.is_empty() {
+            return Vec::new();
+        }
+        if query_norm.contains('*') || query_norm.contains('?') {
+            let regex = match wildcard_regex(&query_norm) {
+                Some(value) => value,
+                None => return Vec::new(),
+            };
+            return self.scan_regex(&regex);
+        }
+        let proximity = parse_proximity(raw_trim);
+        let tokens_source = match &proximity {
+            Some((inner, _)) => inner.clone(),
+            None => query_norm.clone(),
+        };
+        let (token_positions, has_single_cjk) = tokenize_internal(&tokens_source);
+        if proximity.is_none() {
+            let non_space: Vec<char> = query_norm
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            if non_space.len() == 1 && is_cjk(non_space[0]) {
+                let key = non_space[0].to_string();
+                let mut matches = Vec::new();
+                if let Some(map) = self.unigrams.get(&key) {
+                    for (&doc_id, positions) in map {
+                        if let Some(Some(doc)) = self.docs.get(doc_id as usize) {
+                            if matches!(doc.status, DocStatus::Indexed) {
+                                let count = positions.len().max(1);
+                                let length_factor = 1.0 + (doc.text.len() as f64) / 50_000.0;
+                                let score = count as f64 * 6.0 / length_factor;
+                                matches.push((doc_id, score));
+                            }
+                        }
+                    }
+                }
+                return matches;
+            }
+        }
+        if has_single_cjk || token_positions.is_empty() {
+            return self.scan_substring(&tokens_source);
+        }
+        let tokens: Vec<String> = token_positions
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
         let term_maps: Vec<&HashMap<u64, Vec<u32>>> = match tokens
             .iter()
             .map(|token| self.postings.get(token))
@@ -493,6 +641,64 @@ impl ContentIndex {
             Some(maps) => maps,
             None => return Vec::new(),
         };
+        let slop = proximity.map(|(_, value)| value).unwrap_or(0);
+        let mut matches = Vec::new();
+        if slop > 0 {
+            let first_map = term_maps[0];
+            let max_gap = 1u32.saturating_add(slop);
+            for (&doc_id, first_positions) in first_map {
+                let mut per_term: Vec<&Vec<u32>> = Vec::with_capacity(tokens.len());
+                let mut missing = false;
+                for map in &term_maps {
+                    match map.get(&doc_id) {
+                        Some(positions) => per_term.push(positions),
+                        None => {
+                            missing = true;
+                            break;
+                        }
+                    }
+                }
+                if missing {
+                    continue;
+                }
+                let mut matched = false;
+                let mut phrase_count = 0usize;
+                for &first_position in first_positions {
+                    let mut previous = first_position;
+                    let mut ok = true;
+                    for positions in per_term.iter().skip(1) {
+                        let upper = previous.saturating_add(max_gap);
+                        let index = match positions.binary_search(&previous) {
+                            Ok(pos) => pos + 1,
+                            Err(pos) => pos,
+                        };
+                        if index < positions.len() && positions[index] <= upper {
+                            previous = positions[index];
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        matched = true;
+                        phrase_count += 1;
+                    }
+                }
+                if matched {
+                    let term_freq: usize = per_term.iter().map(|positions| positions.len()).sum();
+                    let text_len = self
+                        .docs
+                        .get(doc_id as usize)
+                        .and_then(|slot| slot.as_ref())
+                        .map(|doc| doc.text.len())
+                        .unwrap_or(0);
+                    let length_factor = 1.0 + text_len as f64 / 50_000.0;
+                    let score = (phrase_count as f64 * 5.0 + term_freq as f64) / length_factor;
+                    matches.push((doc_id, score));
+                }
+            }
+            return matches;
+        }
         let anchor_index = match term_maps
             .iter()
             .enumerate()
@@ -503,7 +709,6 @@ impl ContentIndex {
             None => return Vec::new(),
         };
         let anchor_map = term_maps[anchor_index];
-        let mut matches = Vec::new();
         for (&doc_id, anchor_positions) in anchor_map {
             let mut per_term: Vec<&Vec<u32>> = Vec::with_capacity(tokens.len());
             let mut missing = false;
@@ -713,6 +918,7 @@ impl ContentIndex {
                     put_bytes(&mut buffer, b"");
                     put_bytes(&mut buffer, doc.ext.as_bytes());
                     put_u8(&mut buffer, if doc.truncated { 1 } else { 0 });
+                    put_u64(&mut buffer, doc.cost);
                     put_bytes(&mut buffer, doc.text.as_bytes());
                 }
                 DocStatus::Error(reason) => {
@@ -720,6 +926,7 @@ impl ContentIndex {
                     put_bytes(&mut buffer, reason.as_bytes());
                     put_bytes(&mut buffer, doc.ext.as_bytes());
                     put_u8(&mut buffer, 0);
+                    put_u64(&mut buffer, 0);
                     put_bytes(&mut buffer, b"");
                 }
                 DocStatus::Skipped(reason) => {
@@ -727,10 +934,13 @@ impl ContentIndex {
                     put_bytes(&mut buffer, reason.as_bytes());
                     put_bytes(&mut buffer, doc.ext.as_bytes());
                     put_u8(&mut buffer, 0);
+                    put_u64(&mut buffer, 0);
                     put_bytes(&mut buffer, b"");
                 }
             }
         }
+        write_term_map(&mut buffer, &self.postings)?;
+        write_term_map(&mut buffer, &self.unigrams)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("无法创建内容索引目录 {}: {}", parent.display(), error))?;
@@ -775,41 +985,30 @@ impl ContentIndex {
             let kind = reader.read_u8()?;
             let message = reader.read_bytes()?;
             let ext_bytes = reader.read_bytes()?;
-            let ext = String::from_utf8(ext_bytes).map_err(|_| "内容索引扩展名不是 UTF-8".to_string())?;
+            let ext = String::from_utf8(ext_bytes)
+                .map_err(|_| "内容索引扩展名不是 UTF-8".to_string())?;
             let truncated = reader.read_u8()? != 0;
+            let stored_cost = reader.read_u64()?;
             let text_bytes = reader.read_bytes()?;
-            let (status, text, cost, tokens) = match kind {
+            let (status, text, cost) = match kind {
                 0 => {
                     let text = String::from_utf8(text_bytes)
                         .map_err(|_| "内容索引文本不是 UTF-8".to_string())?;
-                    let (tokens, _) = tokenize_capped(&text);
-                    let cost = doc_cost(path_bytes.len(), ext.len(), text.len(), tokens.len());
-                    (DocStatus::Indexed, text, cost, tokens)
+                    (DocStatus::Indexed, text, stored_cost)
                 }
                 1 => {
                     let reason = String::from_utf8(message)
                         .map_err(|_| "内容索引错误信息不是 UTF-8".to_string())?;
-                    (DocStatus::Error(reason), String::new(), 0, Vec::new())
+                    (DocStatus::Error(reason), String::new(), 0)
                 }
                 2 => {
                     let reason = String::from_utf8(message)
                         .map_err(|_| "内容索引跳过原因不是 UTF-8".to_string())?;
-                    (DocStatus::Skipped(reason), String::new(), 0, Vec::new())
+                    (DocStatus::Skipped(reason), String::new(), 0)
                 }
                 _ => return Err("内容索引记录状态无效".to_string()),
             };
             let id = index.docs.len() as u64;
-            if !tokens.is_empty() {
-                for (term, position) in &tokens {
-                    index
-                        .postings
-                        .entry(term.clone())
-                        .or_default()
-                        .entry(id)
-                        .or_default()
-                        .push(*position);
-                }
-            }
             index.by_path.insert(path_bytes.clone(), id);
             index.used_bytes = index.used_bytes.saturating_add(cost);
             index.docs.push(Some(ContentDoc {
@@ -823,8 +1022,80 @@ impl ContentIndex {
                 cost,
             }));
         }
+        let doc_count = index.docs.len() as u64;
+        index.postings = read_term_map(&mut reader, doc_count)?;
+        index.unigrams = read_term_map(&mut reader, doc_count)?;
         Ok(index)
     }
+}
+
+fn write_term_map(
+    buffer: &mut Vec<u8>,
+    map: &HashMap<String, HashMap<u64, Vec<u32>>>,
+) -> Result<(), String> {
+    if map.len() > u32::MAX as usize {
+        return Err("内容索引词项数量过多".to_string());
+    }
+    put_u32(buffer, map.len() as u32);
+    for (term, docs) in map {
+        put_bytes(buffer, term.as_bytes());
+        if docs.len() > u32::MAX as usize {
+            return Err("内容索引倒排列表过长".to_string());
+        }
+        put_u32(buffer, docs.len() as u32);
+        for (doc_id, positions) in docs {
+            put_u64(buffer, *doc_id);
+            if positions.len() > u32::MAX as usize {
+                return Err("内容索引位置列表过长".to_string());
+            }
+            put_u32(buffer, positions.len() as u32);
+            for position in positions {
+                put_u32(buffer, *position);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_term_map(
+    reader: &mut ByteReader,
+    doc_count: u64,
+) -> Result<HashMap<String, HashMap<u64, Vec<u32>>>, String> {
+    let term_count = reader.read_u32()? as usize;
+    if term_count > 10_000_000 {
+        return Err("内容索引词项数量超出限制".to_string());
+    }
+    let mut map: HashMap<String, HashMap<u64, Vec<u32>>> = HashMap::new();
+    for _ in 0..term_count {
+        let term_bytes = reader.read_bytes()?;
+        if term_bytes.len() > 4096 {
+            return Err("内容索引词项过长".to_string());
+        }
+        let term = String::from_utf8(term_bytes)
+            .map_err(|_| "内容索引词项不是 UTF-8".to_string())?;
+        let docs_count = reader.read_u32()? as usize;
+        if docs_count > doc_count as usize {
+            return Err("内容索引倒排文档数超出限制".to_string());
+        }
+        let mut docs: HashMap<u64, Vec<u32>> = HashMap::with_capacity(docs_count);
+        for _ in 0..docs_count {
+            let doc_id = reader.read_u64()?;
+            if doc_id >= doc_count {
+                return Err("内容索引倒排引用了无效文档".to_string());
+            }
+            let position_count = reader.read_u32()? as usize;
+            if position_count > 2_000_000 {
+                return Err("内容索引位置数量超出限制".to_string());
+            }
+            let mut positions = Vec::with_capacity(position_count);
+            for _ in 0..position_count {
+                positions.push(reader.read_u32()?);
+            }
+            docs.insert(doc_id, positions);
+        }
+        map.insert(term, docs);
+    }
+    Ok(map)
 }
 
 fn put_u8(buffer: &mut Vec<u8>, value: u8) {
@@ -940,11 +1211,18 @@ extern "C" {
 const RLIMIT_CPU: i32 = 0;
 #[cfg(target_os = "linux")]
 const RLIMIT_AS: i32 = 9;
+#[cfg(target_os = "linux")]
+const PRIO_PROCESS: i32 = 0;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+}
 
 impl WorkerProcess {
-    fn spawn(timeout_secs: u64, memory_mb: u64) -> Result<WorkerProcess, String> {
+    fn spawn(timeout_secs: u64, memory_mb: u64, nice: u64) -> Result<WorkerProcess, String> {
         #[cfg(not(target_os = "linux"))]
-        let _ = (timeout_secs, memory_mb);
+        let _ = (timeout_secs, memory_mb, nice);
         let executable = env::current_exe()
             .map_err(|error| format!("无法获取当前可执行文件路径: {}", error))?;
         let mut command = Command::new(executable);
@@ -958,6 +1236,7 @@ impl WorkerProcess {
             use std::os::unix::process::CommandExt;
             let memory_bytes = memory_mb.max(32).saturating_mul(1024 * 1024);
             let cpu_seconds = timeout_secs.saturating_mul(2).saturating_add(5).max(5);
+            let nice_value = nice.min(19) as i32;
             unsafe {
                 command.pre_exec(move || {
                     let memory = Rlimit {
@@ -970,6 +1249,7 @@ impl WorkerProcess {
                         rlim_max: cpu_seconds,
                     };
                     let _ = setrlimit(RLIMIT_CPU, &cpu);
+                    let _ = setpriority(PRIO_PROCESS, 0, nice_value);
                     Ok(())
                 });
             }
@@ -1055,33 +1335,83 @@ struct Worker {
     process: Option<WorkerProcess>,
     timeout_secs: u64,
     memory_mb: u64,
+    nice: u64,
 }
 
 impl Worker {
-    fn new(timeout_secs: u64, memory_mb: u64) -> Worker {
+    fn new(timeout_secs: u64, memory_mb: u64, nice: u64) -> Worker {
         Worker {
             process: None,
             timeout_secs,
             memory_mb,
+            nice,
         }
     }
 
     fn extract(&mut self, path: &Path, ext: &str) -> Result<String, String> {
-        if self.process.is_none() {
-            self.process = Some(WorkerProcess::spawn(self.timeout_secs, self.memory_mb)?);
-        }
         let timeout_secs = self.timeout_secs;
-        let result = self
-            .process
-            .as_mut()
-            .unwrap()
-            .request(path, ext, timeout_secs);
-        match result {
-            Ok(WorkerReply::Text(text)) => Ok(text),
-            Ok(WorkerReply::Error(message)) => Err(message),
-            Err(transport) => {
-                self.process = None;
-                Err(transport)
+        for attempt in 0..2 {
+            if self.process.is_none() {
+                self.process = Some(WorkerProcess::spawn(
+                    self.timeout_secs,
+                    self.memory_mb,
+                    self.nice,
+                )?);
+            }
+            let result = self
+                .process
+                .as_mut()
+                .unwrap()
+                .request(path, ext, timeout_secs);
+            match result {
+                Ok(WorkerReply::Text(text)) => return Ok(text),
+                Ok(WorkerReply::Error(message)) => return Err(message),
+                Err(transport) => {
+                    self.process = None;
+                    // 空闲 worker 被杀/崩溃时自动重启并重试一次当前文件；真实超时不重试。
+                    if attempt == 0 && !transport.contains("超时") {
+                        continue;
+                    }
+                    return Err(transport);
+                }
+            }
+        }
+        Err("内容解析进程不可用".to_string())
+    }
+}
+
+struct WorkerPool {
+    workers: Mutex<Vec<Worker>>,
+    size: usize,
+    timeout_secs: u64,
+    memory_mb: u64,
+    nice: u64,
+}
+
+impl WorkerPool {
+    fn new(size: usize, timeout_secs: u64, memory_mb: u64, nice: u64) -> WorkerPool {
+        WorkerPool {
+            workers: Mutex::new(Vec::new()),
+            size: size.max(1).min(16),
+            timeout_secs,
+            memory_mb,
+            nice,
+        }
+    }
+
+    fn acquire(&self) -> Worker {
+        let existing = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop());
+        existing.unwrap_or_else(|| Worker::new(self.timeout_secs, self.memory_mb, self.nice))
+    }
+
+    fn release(&self, worker: Worker) {
+        if let Ok(mut pool) = self.workers.lock() {
+            if pool.len() < self.size {
+                pool.push(worker);
             }
         }
     }
@@ -1102,6 +1432,9 @@ pub struct ContentService {
     scan_requested: AtomicBool,
     event_scan_requested: AtomicBool,
     paused: AtomicBool,
+    stopped: AtomicBool,
+    manager_done: AtomicBool,
+    retry_paths: Mutex<Vec<Vec<u8>>>,
     generation: AtomicU64,
     scan_count: AtomicU64,
     last_scan_unix: AtomicU64,
@@ -1142,6 +1475,9 @@ impl ContentService {
             scan_requested: AtomicBool::new(false),
             event_scan_requested: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            manager_done: AtomicBool::new(false),
+            retry_paths: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             scan_count: AtomicU64::new(0),
             last_scan_unix: AtomicU64::new(0),
@@ -1189,6 +1525,22 @@ impl ContentService {
 
     pub fn notify_change(&self) {
         self.event_scan_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn request_retry(&self, path: Vec<u8>) {
+        if let Ok(mut queue) = self.retry_paths.lock() {
+            if !queue.iter().any(|existing| existing == &path) {
+                queue.push(path);
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn manager_done(&self) -> bool {
+        self.manager_done.load(Ordering::SeqCst)
     }
 
     /// 判断路径是否位于任一内容目录内（用于把 inotify/对账事件转成内容重扫触发）。
@@ -1259,6 +1611,9 @@ impl ContentService {
                 content_extract::UNSUPPORTED_TYPES.join(",")
             ),
             format!("content_dir_count={}", self.config.dirs.len()),
+            format!("content_workers={}", self.config.workers),
+            format!("content_worker_nice={}", self.config.worker_nice),
+            format!("content_throttle_ms={}", self.config.throttle_ms),
             format!(
                 "content_last_scan_unix={}",
                 self.last_scan_unix.load(Ordering::Relaxed)
@@ -1365,7 +1720,88 @@ fn collect_files(
     Ok(())
 }
 
-fn scan_once(service: &Arc<ContentService>, worker: &mut Worker) -> Result<bool, String> {
+fn store_extracted(
+    service: &Arc<ContentService>,
+    path: Vec<u8>,
+    size: u64,
+    mtime_ns: i64,
+    ext: String,
+    raw: String,
+) {
+    let normalized = normalize_text(&raw);
+    let (text, text_truncated) = truncate_text_bytes(&normalized, MAX_DOC_TEXT_BYTES);
+    let (tokens, token_truncated) = tokenize_capped(&text);
+    let cost = doc_cost(path.len(), ext.len(), text.len(), tokens.len());
+    let mut index = service.index_write();
+    let old_cost = index.cost_of(&path);
+    let quota = service.config.max_index_bytes;
+    let fits = quota == 0
+        || index
+            .used_bytes()
+            .saturating_sub(old_cost)
+            .saturating_add(cost)
+            <= quota;
+    if fits {
+        index.upsert_prepared(
+            path,
+            size,
+            mtime_ns,
+            ext,
+            text,
+            text_truncated || token_truncated,
+            tokens,
+            cost,
+        );
+    } else {
+        index.set_status(
+            path,
+            size,
+            mtime_ns,
+            ext,
+            DocStatus::Skipped(format!("超出内容索引配额 {} 字节", quota)),
+        );
+    }
+}
+
+fn store_error(
+    service: &Arc<ContentService>,
+    path: Vec<u8>,
+    size: u64,
+    mtime_ns: i64,
+    ext: String,
+    reason: String,
+) {
+    let mut index = service.index_write();
+    index.set_status(path, size, mtime_ns, ext, DocStatus::Error(reason));
+}
+
+fn process_task(
+    service: &Arc<ContentService>,
+    worker: &mut Worker,
+    path: Vec<u8>,
+    size: u64,
+    mtime_ns: i64,
+    ext: String,
+) {
+    let fs_path = bytes_to_path(&path);
+    match worker.extract(&fs_path, &ext) {
+        Ok(raw) => store_extracted(service, path, size, mtime_ns, ext, raw),
+        Err(reason) => {
+            let parsed_reason = one_line(&reason);
+            eprintln!(
+                "[ksearchd] content parse failed {}: {}",
+                fs_path.display(),
+                parsed_reason
+            );
+            store_error(service, path, size, mtime_ns, ext, parsed_reason);
+        }
+    }
+    if service.config.throttle_ms > 0 {
+        thread::sleep(Duration::from_millis(service.config.throttle_ms.min(60_000)));
+    }
+}
+
+fn scan_once(service: &Arc<ContentService>, pool: &WorkerPool) -> Result<bool, String> {
     let config = &service.config;
     let mut current: HashMap<Vec<u8>, (u64, i64, String)> = HashMap::new();
     for dir in &config.dirs {
@@ -1381,6 +1817,7 @@ fn scan_once(service: &Arc<ContentService>, worker: &mut Worker) -> Result<bool,
     }
     let mut paths: Vec<Vec<u8>> = current.keys().cloned().collect();
     paths.sort();
+    let mut tasks: Vec<(Vec<u8>, u64, i64, String)> = Vec::new();
     for path in paths {
         if service.paused.load(Ordering::SeqCst) {
             service.scan_requested.store(true, Ordering::SeqCst);
@@ -1411,55 +1848,43 @@ fn scan_once(service: &Arc<ContentService>, worker: &mut Worker) -> Result<bool,
             changed = true;
             continue;
         }
-        let fs_path = bytes_to_path(&path);
-        match worker.extract(&fs_path, &ext) {
-            Ok(raw) => {
-                let normalized = normalize_text(&raw);
-                let (text, text_truncated) = truncate_text_bytes(&normalized, MAX_DOC_TEXT_BYTES);
-                let (tokens, token_truncated) = tokenize_capped(&text);
-                let cost = doc_cost(path.len(), ext.len(), text.len(), tokens.len());
-                let mut index = service.index_write();
-                let old_cost = index.cost_of(&path);
-                let quota = config.max_index_bytes;
-                let fits = quota == 0
-                    || index
-                        .used_bytes()
-                        .saturating_sub(old_cost)
-                        .saturating_add(cost)
-                        <= quota;
-                if fits {
-                    index.upsert_prepared(
-                        path,
-                        size,
-                        mtime_ns,
-                        ext,
-                        text,
-                        text_truncated || token_truncated,
-                        tokens,
-                        cost,
-                    );
-                } else {
-                    index.set_status(
-                        path,
-                        size,
-                        mtime_ns,
-                        ext,
-                        DocStatus::Skipped(format!("超出内容索引配额 {} 字节", quota)),
-                    );
-                }
-                changed = true;
+        tasks.push((path, size, mtime_ns, ext));
+    }
+    if !tasks.is_empty() && !service.paused.load(Ordering::SeqCst) {
+        let task_count = tasks.len();
+        let queue: Mutex<VecDeque<(Vec<u8>, u64, i64, String)>> =
+            Mutex::new(VecDeque::from(tasks));
+        let worker_count = pool.size.min(task_count).max(1);
+        let any_changed = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let mut worker = pool.acquire();
+                    loop {
+                        if service.stopped.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if service.paused.load(Ordering::SeqCst) {
+                            service.scan_requested.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        let task = match queue.lock() {
+                            Ok(mut guard) => guard.pop_front(),
+                            Err(_) => None,
+                        };
+                        let (path, size, mtime_ns, ext) = match task {
+                            Some(value) => value,
+                            None => break,
+                        };
+                        process_task(service, &mut worker, path, size, mtime_ns, ext);
+                        any_changed.store(true, Ordering::SeqCst);
+                    }
+                    pool.release(worker);
+                });
             }
-            Err(reason) => {
-                let parsed_reason = one_line(&reason);
-                eprintln!(
-                    "[ksearchd] content parse failed {}: {}",
-                    fs_path.display(),
-                    parsed_reason
-                );
-                let mut index = service.index_write();
-                index.set_status(path, size, mtime_ns, ext, DocStatus::Error(parsed_reason));
-                changed = true;
-            }
+        });
+        if any_changed.load(Ordering::SeqCst) {
+            changed = true;
         }
     }
     if changed {
@@ -1469,17 +1894,116 @@ fn scan_once(service: &Arc<ContentService>, worker: &mut Worker) -> Result<bool,
     Ok(changed)
 }
 
+fn retry_paths(
+    service: &Arc<ContentService>,
+    pool: &WorkerPool,
+    paths: Vec<Vec<u8>>,
+) -> Result<bool, String> {
+    let config = &service.config;
+    let mut changed = false;
+    for path in paths {
+        if service.stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        if service.paused.load(Ordering::SeqCst) {
+            service.request_retry(path);
+            continue;
+        }
+        if !service.affects_path(&path) {
+            continue;
+        }
+        let fs_path = bytes_to_path(&path);
+        let ext = match fs_path.extension().and_then(|value| value.to_str()) {
+            Some(value) => value.to_ascii_lowercase(),
+            None => continue,
+        };
+        if !config.types.iter().any(|wanted| wanted == &ext) {
+            continue;
+        }
+        let metadata = match fs::metadata(&fs_path) {
+            Ok(value) if value.is_file() => value,
+            _ => {
+                let mut index = service.index_write();
+                index.remove(&path);
+                changed = true;
+                continue;
+            }
+        };
+        let size = metadata.len();
+        let mtime_ns = metadata.modified().map(system_time_to_ns).unwrap_or(0);
+        if size > config.max_file_size {
+            let mut index = service.index_write();
+            index.set_status(
+                path,
+                size,
+                mtime_ns,
+                ext,
+                DocStatus::Skipped(format!(
+                    "文件大小 {} 字节超过上限 {} 字节",
+                    size, config.max_file_size
+                )),
+            );
+            changed = true;
+            continue;
+        }
+        let mut worker = pool.acquire();
+        process_task(service, &mut worker, path, size, mtime_ns, ext);
+        pool.release(worker);
+        changed = true;
+    }
+    if changed {
+        let index = service.index_read();
+        index.save(&ContentService::index_path(&service.data_dir))?;
+    }
+    Ok(changed)
+}
+
 fn manager_loop(service: Arc<ContentService>) {
-    let mut worker = Worker::new(
+    let pool = WorkerPool::new(
+        service.config.workers,
         service.config.parse_timeout_secs,
         service.config.worker_memory_mb,
+        service.config.worker_nice,
     );
     let mut first = true;
     let mut last_scan = Instant::now();
     loop {
+        if service.stopped.load(Ordering::Relaxed) {
+            break;
+        }
         if service.paused.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(200));
             continue;
+        }
+        let retries: Vec<Vec<u8>> = match service.retry_paths.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        };
+        if !retries.is_empty() {
+            service.scanning.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            match retry_paths(&service, &pool, retries) {
+                Ok(_) => {
+                    service.scan_count.fetch_add(1, Ordering::SeqCst);
+                    service.generation.fetch_add(1, Ordering::SeqCst);
+                    service
+                        .last_scan_unix
+                        .store(unix_now(), Ordering::Relaxed);
+                    service
+                        .last_scan_ms
+                        .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if let Ok(mut last_error) = service.last_error.lock() {
+                        last_error.clear();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[ksearchd] content retry failed: {}", error);
+                    if let Ok(mut last_error) = service.last_error.lock() {
+                        *last_error = one_line(&error);
+                    }
+                }
+            }
+            service.scanning.store(false, Ordering::SeqCst);
         }
         let requested = service.scan_requested.swap(false, Ordering::SeqCst);
         let event_pending = service.event_scan_requested.load(Ordering::SeqCst);
@@ -1494,7 +2018,7 @@ fn manager_loop(service: Arc<ContentService>) {
             }
             service.scanning.store(true, Ordering::SeqCst);
             let started = Instant::now();
-            let result = scan_once(&service, &mut worker);
+            let result = scan_once(&service, &pool);
             service.scanning.store(false, Ordering::SeqCst);
             last_scan = Instant::now();
             service.scan_count.fetch_add(1, Ordering::SeqCst);
@@ -1516,12 +2040,13 @@ fn manager_loop(service: Arc<ContentService>) {
                         (indexed, errors, skipped, index.used_bytes())
                     };
                     eprintln!(
-                        "[ksearchd] content scan done: indexed={} errors={} skipped={} used_bytes={} dirs={}",
+                        "[ksearchd] content scan done: indexed={} errors={} skipped={} used_bytes={} dirs={} workers={}",
                         indexed,
                         errors,
                         skipped,
                         used,
-                        service.config.dirs.len()
+                        service.config.dirs.len(),
+                        service.config.workers
                     );
                 }
                 Err(error) => {
@@ -1534,6 +2059,7 @@ fn manager_loop(service: Arc<ContentService>) {
         }
         thread::sleep(Duration::from_millis(200));
     }
+    service.manager_done.store(true, Ordering::SeqCst);
 }
 
 /// 独立解析进程入口（由 ksearchd --content-worker 调用）。
@@ -1692,6 +2218,31 @@ mod tests {
     }
 
     #[test]
+    fn single_cjk_wildcard_regex_proximity_queries() {
+        let mut index = ContentIndex::new();
+        insert(&mut index, "/a.txt", "年度预算报告 项目计划 annual report");
+        insert(&mut index, "/b.txt", "报告草稿 预算 年度说明");
+        insert(&mut index, "/c.txt", "预算 中间很多无关词语 报告");
+        let names = |hits: Vec<ContentMatch>| -> Vec<String> {
+            hits.into_iter()
+                .map(|hit| String::from_utf8(hit.path).unwrap())
+                .collect()
+        };
+        let single = names(index.search("报", 10));
+        assert_eq!(single.len(), 3, "single={:?}", single);
+
+        let wildcard = names(index.search("rep*", 10));
+        assert_eq!(wildcard, vec!["/a.txt".to_string()]);
+
+        let regex = names(index.search("re:预算.{0,2}报告", 10));
+        assert_eq!(regex, vec!["/a.txt".to_string()]);
+
+        let prox = names(index.search("\"预算 报告\"~2", 10));
+        assert_eq!(prox, vec!["/a.txt".to_string()]);
+        assert!(index.search("\"预算 报告\"", 10).is_empty());
+    }
+
+    #[test]
     fn preview_marks_content_match_context() {
         let mut index = ContentIndex::new();
         insert(&mut index, "/p.txt", "前文 年度预算报告 项目计划 后文");
@@ -1742,6 +2293,8 @@ mod tests {
         let hits = loaded.search("项目计划", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, b"/a.txt");
+        let single = loaded.search("预", 10);
+        assert_eq!(single.len(), 1, "unigram postings should load from v2 index");
         let errors = loaded.error_docs();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].1, "PDF 解析失败");

@@ -28,6 +28,7 @@ ksearchctl — 麒麟文件搜索命令行客户端
   ksearchctl status
   ksearchctl doctor            # 诊断摘要（不输出文件名/根目录路径）
   ksearchctl pause | resume | refresh
+  ksearchctl reload            # 热重载内容搜索配置（根目录/exclude 变化仍需重启）
   ksearchctl reindex
   ksearchctl ping | shutdown
   ksearchctl version
@@ -42,6 +43,7 @@ EFU 文件列表:
   ksearchctl content [--limit 50] <关键词或短语...>
   ksearchctl content-status
   ksearchctl content-reindex
+  ksearchctl content-retry <文件路径>   # 立即重试单个文件的内容解析
   ksearchctl content-reset     # 清空内容索引后重扫
 
 保存的搜索（与界面共享 ~/.config/kylin-search/saved.tsv）:
@@ -743,6 +745,29 @@ regex: content: sort: order:；详情见 README。
                     println!("  - {}", warning);
                 }
             }
+        }
+        Ok(0)
+    }
+
+    fn handle_content_retry(ctx: &Context, args: &[String]) -> Result<i32, String> {
+        if args.len() != 1 || args[0].starts_with("--") {
+            return Err("用法: ksearchctl content-retry <文件路径>".to_string());
+        }
+        let path = std::path::Path::new(&args[0]);
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let socket = socket_path(ctx)?;
+        let request = format!(
+            "CONTENT_RETRY {}",
+            hex_encode(&ksearch::engine::path_bytes(&canonical))
+        );
+        let reply = match send_request(&socket, &request) {
+            Ok(value) => value,
+            Err(error) => return Ok(report_request_error(ctx, "content-retry", error)),
+        };
+        if ctx.json {
+            println!("{}", api::simple_ok_json("content-retry", &reply.first));
+        } else {
+            println!("{}", reply.first);
         }
         Ok(0)
     }
@@ -1530,7 +1555,7 @@ regex: content: sort: order:；详情见 README。
         match command {
             "query" | "search" => handle_search(&ctx, command, command_args),
             "status" => handle_status(&ctx),
-            "reindex" | "pause" | "resume" | "refresh" | "ping" | "shutdown" => {
+            "reindex" | "pause" | "resume" | "refresh" | "reload" | "ping" | "shutdown" => {
                 if !command_args.is_empty() {
                     return Err(format!("{} 不接受参数", command));
                 }
@@ -1550,6 +1575,7 @@ regex: content: sort: order:；详情见 README。
                 }
                 handle_content_reindex(&ctx)
             }
+            "content-retry" => handle_content_retry(&ctx, command_args),
             "content-reset" => {
                 if !command_args.is_empty() {
                     return Err("content-reset 不接受参数".to_string());

@@ -104,6 +104,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
         http_token: Option<String>,
         http_allow_remote: bool,
         content: Option<ContentConfig>,
+        config_path: Option<PathBuf>,
     }
 
     fn arg_value(args: &[String], name: &str) -> Option<String> {
@@ -162,6 +163,74 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 .map_err(|_| format!("{} 的数值无效: {}", cli_name, raw)),
             None => Ok(config_value.unwrap_or(default)),
         }
+    }
+
+    fn build_content_config(
+        file_config: &FileConfig,
+        home: &Path,
+    ) -> Result<Option<ContentConfig>, String> {
+        if !file_config.content_enabled.unwrap_or(false) {
+            return Ok(None);
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for raw in &file_config.content_dirs {
+            let expanded = expand_user_path(&raw.to_string_lossy(), home);
+            let canonical = fs::canonicalize(&expanded)
+                .map_err(|error| format!("内容目录不可用 {}: {}", expanded.display(), error))?;
+            if !canonical.is_dir() {
+                return Err(format!("内容目录不是目录: {}", canonical.display()));
+            }
+            if !dirs.contains(&canonical) {
+                dirs.push(canonical);
+            }
+        }
+        if dirs.is_empty() {
+            return Err("[content] enabled = true 时至少需要一个 dir = <目录>".to_string());
+        }
+        let mut types: Vec<String> = if file_config.content_types.is_empty() {
+            content_extract::SUPPORTED_TYPES
+                .iter()
+                .map(|value| value.to_string())
+                .collect()
+        } else {
+            file_config.content_types.clone()
+        };
+        types.sort();
+        types.dedup();
+        for content_type in &types {
+            if !content_extract::is_supported_type(content_type) {
+                return Err(format!(
+                    "不支持的内容类型 \"{}\"；首期支持: {}（旧版 Office 和 WPS 私有格式不在支持范围）",
+                    content_type,
+                    content_extract::SUPPORTED_TYPES.join(",")
+                ));
+            }
+        }
+        let max_file_size = file_config
+            .content_max_file_size
+            .unwrap_or(10 * 1024 * 1024);
+        let max_index_bytes = file_config
+            .content_max_index_bytes
+            .unwrap_or(256 * 1024 * 1024);
+        let parse_timeout_secs = file_config.content_parse_timeout_secs.unwrap_or(10);
+        let scan_interval_secs = file_config.content_scan_interval_secs.unwrap_or(60);
+        let worker_memory_mb = file_config.content_worker_memory_mb.unwrap_or(256);
+        let workers = file_config.content_workers.unwrap_or(2);
+        let worker_nice = file_config.content_worker_nice.unwrap_or(10);
+        let throttle_ms = file_config.content_throttle_ms.unwrap_or(0);
+        Ok(Some(ContentConfig {
+            enabled: true,
+            dirs,
+            types,
+            max_file_size,
+            max_index_bytes,
+            parse_timeout_secs,
+            scan_interval_secs,
+            worker_memory_mb,
+            workers,
+            worker_nice,
+            throttle_ms,
+        }))
     }
 
     fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -322,63 +391,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             }
         };
 
-        let content = if file_config.content_enabled.unwrap_or(false) {
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            for raw in &file_config.content_dirs {
-                let expanded = expand_user_path(&raw.to_string_lossy(), &home);
-                let canonical = fs::canonicalize(&expanded)
-                    .map_err(|error| format!("内容目录不可用 {}: {}", expanded.display(), error))?;
-                if !canonical.is_dir() {
-                    return Err(format!("内容目录不是目录: {}", canonical.display()));
-                }
-                if !dirs.contains(&canonical) {
-                    dirs.push(canonical);
-                }
-            }
-            if dirs.is_empty() {
-                return Err("[content] enabled = true 时至少需要一个 dir = <目录>".to_string());
-            }
-            let mut types: Vec<String> = if file_config.content_types.is_empty() {
-                content_extract::SUPPORTED_TYPES
-                    .iter()
-                    .map(|value| value.to_string())
-                    .collect()
-            } else {
-                file_config.content_types.clone()
-            };
-            types.sort();
-            types.dedup();
-            for content_type in &types {
-                if !content_extract::is_supported_type(content_type) {
-                    return Err(format!(
-                        "不支持的内容类型 \"{}\"；首期支持: {}（旧版 Office 和 WPS 私有格式不在支持范围）",
-                        content_type,
-                        content_extract::SUPPORTED_TYPES.join(",")
-                    ));
-                }
-            }
-            let max_file_size = file_config
-                .content_max_file_size
-                .unwrap_or(10 * 1024 * 1024);
-            let max_index_bytes = file_config
-                .content_max_index_bytes
-                .unwrap_or(256 * 1024 * 1024);
-            let parse_timeout_secs = file_config.content_parse_timeout_secs.unwrap_or(10);
-            let scan_interval_secs = file_config.content_scan_interval_secs.unwrap_or(60);
-            let worker_memory_mb = file_config.content_worker_memory_mb.unwrap_or(256);
-            Some(ContentConfig {
-                enabled: true,
-                dirs,
-                types,
-                max_file_size,
-                max_index_bytes,
-                parse_timeout_secs,
-                scan_interval_secs,
-                worker_memory_mb,
-            })
-        } else {
-            None
-        };
+        let content = build_content_config(&file_config, &home)?;
 
         Ok(Options {
             roots,
@@ -393,6 +406,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             http_token,
             http_allow_remote: http_allow_remote && http_bind.is_some(),
             content,
+            config_path,
         })
     }
 
@@ -608,7 +622,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
     }
 
     fn content_status_lines(shared: &Shared) -> Vec<String> {
-        if let Some(content) = &shared.content {
+        if let Some(content) = shared.content_service() {
             content.status_lines()
         } else {
             vec![
@@ -946,7 +960,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         return;
                     }
                 };
-                let content = match &shared.content {
+                let content = match shared.content_service() {
                     Some(value) => value,
                     None => {
                         send_http_json(
@@ -1012,7 +1026,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 let started = Instant::now();
                 let result = {
                     let engine = read_engine(&shared);
-                    match &shared.content {
+                    match shared.content_service() {
                         Some(content) => {
                             let content_index = content.index_read();
                             engine.search_with_content(
@@ -1095,6 +1109,97 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
 
         let result: Result<(), String> = (|| {
             match command {
+                "RELOAD" => {
+                    let config_path = shared
+                        .config_path
+                        .clone()
+                        .ok_or_else(|| "守护进程未通过配置文件启动，无法热重载".to_string())?;
+                    let text = fs::read_to_string(&config_path).map_err(|error| {
+                        format!("无法读取配置文件 {}: {}", config_path.display(), error)
+                    })?;
+                    let file_config = parse_config(&text)
+                        .map_err(|error| format!("配置文件 {}: {}", config_path.display(), error))?;
+                    let home = env_path("HOME")
+                        .ok_or_else(|| "环境变量 HOME 未设置，无法热重载".to_string())?;
+                    let mut new_roots: Vec<PathBuf> = Vec::new();
+                    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+                    for raw in &file_config.roots {
+                        let expanded = expand_user_path(&raw.to_string_lossy(), &home);
+                        let canonical = fs::canonicalize(&expanded)
+                            .map_err(|error| format!("根目录不可用 {}: {}", expanded.display(), error))?;
+                        if !canonical.is_dir() {
+                            return Err(format!("根路径不是目录: {}", canonical.display()));
+                        }
+                        if seen_roots.insert(canonical.clone()) {
+                            new_roots.push(canonical);
+                        }
+                    }
+                    if new_roots.is_empty() {
+                        return Err("至少需要一个根目录".to_string());
+                    }
+                    if new_roots != shared.roots {
+                        return Err("根目录变化需要重启守护进程".to_string());
+                    }
+                    if let Some(raw) = &file_config.data_dir {
+                        let candidate = clean_lexical(expand_user_path(&raw.to_string_lossy(), &home));
+                        if candidate != shared.data_dir {
+                            return Err("data_dir 变化需要重启守护进程".to_string());
+                        }
+                    }
+                    let mut new_excludes: Vec<PathBuf> = Vec::new();
+                    for raw in &file_config.excludes {
+                        let expanded = expand_user_path(raw, &home);
+                        if expanded.is_absolute() {
+                            new_excludes.push(clean_lexical(expanded));
+                        } else {
+                            for root in &new_roots {
+                                new_excludes.push(clean_lexical(root.join(raw)));
+                            }
+                        }
+                    }
+                    for root in &new_roots {
+                        if shared.data_dir.starts_with(root) {
+                            new_excludes.push(shared.data_dir.clone());
+                        }
+                    }
+                    new_excludes.sort();
+                    new_excludes.dedup();
+                    if new_excludes != shared.excludes {
+                        return Err("exclude 规则变化需要重启守护进程".to_string());
+                    }
+                    let new_config = build_content_config(&file_config, &home)?;
+                    if let Some(old) = shared.content_service() {
+                        old.stop();
+                        let started = Instant::now();
+                        while !old.manager_done() && started.elapsed() < Duration::from_secs(10) {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        if !old.manager_done() {
+                            return Err("旧内容扫描正在停止，请稍后重试".to_string());
+                        }
+                    }
+                    let new_service = new_config
+                        .map(|config| ContentService::load(config, shared.data_dir.clone()));
+                    if shared.paused.load(Ordering::SeqCst) {
+                        if let Some(service) = &new_service {
+                            service.set_paused(true);
+                        }
+                    }
+                    shared.replace_content(new_service.clone());
+                    if let Some(service) = new_service {
+                        ContentService::spawn_manager(service);
+                    }
+                    writeln!(
+                        writer,
+                        "OK config_reloaded content={}",
+                        if shared.content_service().is_some() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
                 "PING" => {
                     writeln!(writer, "PONG").map_err(|error| error.to_string())?;
                 }
@@ -1110,14 +1215,14 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                 }
                 "PAUSE" => {
                     shared.paused.store(true, Ordering::SeqCst);
-                    if let Some(content) = &shared.content {
+                    if let Some(content) = shared.content_service() {
                         content.set_paused(true);
                     }
                     writeln!(writer, "OK paused").map_err(|error| error.to_string())?;
                 }
                 "RESUME" => {
                     shared.paused.store(false, Ordering::SeqCst);
-                    if let Some(content) = &shared.content {
+                    if let Some(content) = shared.content_service() {
                         content.set_paused(false);
                     }
                     writeln!(writer, "OK resumed").map_err(|error| error.to_string())?;
@@ -1142,7 +1247,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
-                    if let Some(content) = &shared.content {
+                    if let Some(content) = shared.content_service() {
                         content.request_scan();
                     }
                     writeln!(writer, "OK refreshed").map_err(|error| error.to_string())?;
@@ -1155,7 +1260,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     writeln!(writer, "END").map_err(|error| error.to_string())?;
                 }
                 "CONTENT_RESET" => {
-                    match &shared.content {
+                    match shared.content_service() {
                         Some(content) => {
                             content.reset_index()?;
                             writeln!(writer, "OK content_reset")
@@ -1169,7 +1274,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         return Err("用法: PREVIEW <hex-path> [<hex-query>]".to_string());
                     }
                     let path = hex_decode(parts[1])?;
-                    let content = match &shared.content {
+                    let content = match shared.content_service() {
                         Some(value) => value,
                         None => return Err("内容索引未启用".to_string()),
                     };
@@ -1198,11 +1303,24 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         None => return Err("该文件没有可用的内容索引文本".to_string()),
                     }
                 }
+                "CONTENT_RETRY" => {
+                    if parts.len() != 2 {
+                        return Err("用法: CONTENT_RETRY <hex-path>".to_string());
+                    }
+                    let path = hex_decode(parts[1])?;
+                    let content = match shared.content_service() {
+                        Some(value) => value,
+                        None => return Err("内容索引未启用".to_string()),
+                    };
+                    content.request_retry(path);
+                    writeln!(writer, "OK content_retry_requested")
+                        .map_err(|error| error.to_string())?;
+                }
                 "CONTENT_REINDEX" => {
                     if shared.paused.load(Ordering::SeqCst) {
                         return Err("索引已暂停，先执行 RESUME".to_string());
                     }
-                    match &shared.content {
+                    match shared.content_service() {
                         Some(content) => {
                             content.request_scan();
                             writeln!(writer, "OK content_scan_requested")
@@ -1224,7 +1342,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                     let query_bytes = hex_decode(parts[2])?;
                     let query = String::from_utf8(query_bytes)
                         .map_err(|_| "查询文本必须是 UTF-8".to_string())?;
-                    let content = match &shared.content {
+                    let content = match shared.content_service() {
                         Some(value) => value,
                         None => return Err("内容索引未启用".to_string()),
                     };
@@ -1368,7 +1486,7 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
                         .map_err(|_| "查询文本必须是 UTF-8".to_string())?;
                     let hits = {
                         let engine = read_engine(&shared);
-                        match &shared.content {
+                        match shared.content_service() {
                             Some(content) => {
                                 let content_index = content.index_read();
                                 engine.search_with_content(
@@ -1590,7 +1708,8 @@ mmap 复用；否则全量构建。本进程在前台运行，不需要 root。
             http_bind: http_bind_text.clone(),
             http_token_required,
             http_allow_remote: options.http_allow_remote,
-            content: content_service.clone(),
+            content: RwLock::new(content_service.clone()),
+            config_path: options.config_path.clone(),
             socket_path: options.socket.clone(),
             started: Instant::now(),
         });

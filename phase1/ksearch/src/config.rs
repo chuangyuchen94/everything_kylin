@@ -22,6 +22,9 @@ pub struct FileConfig {
     pub content_parse_timeout_secs: Option<u64>,
     pub content_scan_interval_secs: Option<u64>,
     pub content_worker_memory_mb: Option<u64>,
+    pub content_workers: Option<usize>,
+    pub content_worker_nice: Option<u64>,
+    pub content_throttle_ms: Option<u64>,
 }
 
 fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
@@ -243,6 +246,23 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
                         }
                         config.content_worker_memory_mb = Some(number);
                     }
+                    "workers" => {
+                        let number: usize = parse_number(&key, &value)?;
+                        if number == 0 || number > 16 {
+                            return Err(format!("第 {} 行: workers 取值范围为 1..16", line_no));
+                        }
+                        config.content_workers = Some(number);
+                    }
+                    "worker_nice" => {
+                        let number: u64 = parse_number(&key, &value)?;
+                        if number > 19 {
+                            return Err(format!("第 {} 行: worker_nice 取值范围为 0..19", line_no));
+                        }
+                        config.content_worker_nice = Some(number);
+                    }
+                    "throttle_ms" => {
+                        config.content_throttle_ms = Some(parse_number(&key, &value)?);
+                    }
                     "types" | "type" => {
                         let mut added = 0usize;
                         for part in trimmed.split(|ch: char| ch == ',' || ch.is_whitespace()) {
@@ -318,7 +338,10 @@ pub fn serialize_config(config: &FileConfig) -> String {
         || config.content_max_index_bytes.is_some()
         || config.content_parse_timeout_secs.is_some()
         || config.content_scan_interval_secs.is_some()
-        || config.content_worker_memory_mb.is_some();
+        || config.content_worker_memory_mb.is_some()
+        || config.content_workers.is_some()
+        || config.content_worker_nice.is_some()
+        || config.content_throttle_ms.is_some();
     if has_content {
         if !out.is_empty() {
             out.push('\n');
@@ -341,6 +364,15 @@ pub fn serialize_config(config: &FileConfig) -> String {
         }
         if let Some(value) = config.content_worker_memory_mb {
             out.push_str(&format!("worker_memory_mb = {}\n", value));
+        }
+        if let Some(value) = config.content_workers {
+            out.push_str(&format!("workers = {}\n", value));
+        }
+        if let Some(value) = config.content_worker_nice {
+            out.push_str(&format!("worker_nice = {}\n", value));
+        }
+        if let Some(value) = config.content_throttle_ms {
+            out.push_str(&format!("throttle_ms = {}\n", value));
         }
         if !config.content_types.is_empty() {
             out.push_str(&format!("types = {}\n", config.content_types.join(",")));
@@ -436,6 +468,9 @@ path = '/data/work space'
             content_parse_timeout_secs: None,
             content_scan_interval_secs: None,
             content_worker_memory_mb: None,
+            content_workers: None,
+            content_worker_nice: None,
+            content_throttle_ms: None,
         };
         let serialized = serialize_config(&config);
         assert_eq!(parse_config(&serialized).unwrap(), config);
@@ -456,6 +491,9 @@ max_index_bytes = 1048576
 parse_timeout_secs = 5
 scan_interval_secs = 0
 worker_memory_mb = 128
+workers = 2
+worker_nice = 10
+throttle_ms = 5
 types = txt, md, pdf
 type = docx
 
@@ -474,6 +512,9 @@ path = /home/user
         assert_eq!(config.content_parse_timeout_secs, Some(5));
         assert_eq!(config.content_scan_interval_secs, Some(0));
         assert_eq!(config.content_worker_memory_mb, Some(128));
+        assert_eq!(config.content_workers, Some(2));
+        assert_eq!(config.content_worker_nice, Some(10));
+        assert_eq!(config.content_throttle_ms, Some(5));
         let serialized = serialize_config(&config);
         assert_eq!(parse_config(&serialized).unwrap(), config);
         assert!(parse_config("[content]\nunknown = 1\n[root]\npath=/a\n").is_err());

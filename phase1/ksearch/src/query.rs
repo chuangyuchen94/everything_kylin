@@ -777,6 +777,23 @@ pub fn possible_kinds(expr: &Expr) -> (bool, bool) {
     }
 }
 
+/// 返回表达式求值时必须满足的一个正向 content: 条件（仅 Filter(Content) 或 And 顶层分支）。
+/// 用于内容倒排候选优先的快速路径；遇到 Or/Not 等返回 None 时回退完整扫描。
+pub fn required_content_query(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Filter(Filter::Content(query)) => Some(query),
+        Expr::And(items) => {
+            for item in items {
+                if let Some(query) = required_content_query(item) {
+                    return Some(query);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// 单个字面量词（无布尔/过滤/通配符）可以走索引的快速子串查询路径。
 pub fn simple_literal(expr: &Expr) -> Option<&str> {
     match expr {

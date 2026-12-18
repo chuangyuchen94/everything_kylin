@@ -105,13 +105,18 @@ max_index_bytes = 268435456
 parse_timeout_secs = 10
 scan_interval_secs = 60
 worker_memory_mb = 256
+workers = 2
+worker_nice = 10
+throttle_ms = 0
 types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf
 ```
 
 - `dir` 可重复；启动时必须存在，会 canonicalize；内容目录建议位于普通 `[root]` 内，这样 `content:` 筛选可以和文件名搜索自然合并（不在 root 内时启动会警告，仍可用 `content` 命令单独查询内容索引）；
 - `types` 不写时默认支持上表全部类型；写未知/首期不支持类型会在启动时报错；
 - `max_file_size` 是单文件大小上限（默认 10 MiB）；`max_index_bytes` 是内容索引配额（默认 256 MiB，0 表示不限制，超配额的文件记为跳过）；`scan_interval_secs` 为 0 时只在启动和手动 `content-reindex`/`refresh` 时扫描；
-- 内容索引持久化在 `<data_dir>/content/index.bin`（原子写入），重启自动加载；文件大小或 mtime 不变不会重复解析；索引损坏时记录日志并自动重建；`content-reset` 可清空内容索引后重扫。
+- `workers` 控制并行解析 worker 数（默认 2，1..16）；`worker_nice` 在 Linux 下降低解析进程 CPU 优先级（默认 10）；`throttle_ms` 是每个文件解析后的限速休眠（默认 0）；
+- 修改 `[content]`（目录/类型/配额/并发/超时等）后可以执行 `ksearchctl reload` 热重载，无需重启守护进程；根目录、exclude、data_dir 变化仍需要重启守护进程（`reload` 会明确报错）；
+- 内容索引持久化在 `<data_dir>/content/index.bin`（原子写入，格式版本 2，直接保存紧凑 postings 与中文单字倒排，启动时不再从文本重建倒排）；文件大小或 mtime 不变不会重复解析；索引损坏时记录日志并自动重建；`content-reset` 可清空内容索引后重扫。
 
 ### 支持矩阵
 
@@ -119,9 +124,9 @@ types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf
 |---|---|
 | 纯文本 `txt/md/markdown/log/csv/json/xml` | UTF-8（含 BOM）、UTF-16 LE/BE（BOM 或无 BOM 启发式）、GB18030/GBK 自动识别 |
 | `html/htm` | 去标签、解码常见实体、跳过 script/style/注释 |
-| Office Open XML `docx/xlsx/pptx` | ZIP + XML 文本提取（docx 正文/页眉页脚/脚注尾注，xlsx 共享字符串与工作表，pptx 幻灯片/备注页） |
+| Office Open XML `docx/xlsx/pptx` | ZIP + XML 文本提取（docx 正文/页眉页脚/脚注尾注，xlsx 共享字符串与工作表并跳过公式 `<f>` 文本，pptx 幻灯片/备注页） |
 | ODF `odt/ods/odp` | 提取 `content.xml` 文本 |
-| `pdf` | 通过 `pdf-extract` 提取文本（支持带 ToUnicode CMap 的中文 PDF；扫描件/纯图片 PDF 无文本，不做 OCR） |
+| `pdf` | 通过 `pdf-extract` 提取文本（支持带 ToUnicode CMap 的中文 PDF；扫描件/纯图片 PDF 无文本，不做 OCR；加密 PDF 会记录明确的“已加密”解析失败原因） |
 | 旧版 Office `.doc/.xls/.ppt`、WPS `.wps/.et/.dps`、宏格式 | **不承诺、不索引**；状态和界面覆盖范围里会列出 |
 
 限制：单文件提取文本最多 4 MiB；每个文档保存的归一化文本最多 512 KiB、倒排位置最多 100,000 个（超出标记 `truncated`，只索引前部）；解析失败/超配额/超大小的原因会记录，文件不变时下次扫描不重复解析（记录原始原因供排查）；文件变化后会重试。
@@ -136,10 +141,13 @@ ksearchctl search 'content:预算 ext:pdf'
 ksearchctl search 'content:"annual report" type:file'
 ksearchctl content-status [--json]
 ksearchctl content-reindex
+ksearchctl content-retry <文件路径>   # 只重试单个文件的内容解析
 ksearchctl content-reset
+ksearchctl reload                     # 热重载 [content] 配置
 ```
 
-- 中文连续片段切成二元组（如“年度预算报告” → 年度/度预/预算/算报/报告），拉丁/数字连续片段切成小写词；查询按词/二元组顺序与位置连续性验证短语；单字中文查询对已保存的归一化文本做回退扫描；
+- 中文连续片段切成二元组（如“年度预算报告” → 年度/度预/预算/算报/报告），同时建立中文单字倒排用于单字查询；拉丁/数字连续片段切成小写词；查询按词/二元组顺序与位置连续性验证短语；
+- 内容查询扩展语法（`ksearchctl content` 与 `content:` 过滤值）：`rep*`/`te?t` 通配符；`re:<正则>`/`regex:<正则>` 正则（区分大小写，支持 `(?i)`）；`"预算 报告"~2` 近邻（词按顺序，相邻词位置间隔不超过 1+2 个 token）；多条件可继续在文件名查询中用多个 `content:`（AND）或 `|`（OR）；
 - **相关性排序**：内容检索结果按短语出现次数、词频和文档长度归一化评分排序（JSON 结果含 `score`，同分按路径）；`ksearchctl content` / `/v1/content` 默认按相关性返回；
 - **事件驱动增量**：文件名 watcher 收到内容目录内的新增/修改/删除事件后会通知内容管理器，在约 1 秒内做一次增量重扫（合并短时间内的多次事件）；周期扫描和 `refresh` / `content-reindex` 仍保留；
 - 归一化使用 NFKC + Unicode 小写；保存的归一化文本用于生成摘要 snippet（JSON 结果含 `snippet` 和 `truncated`）；
@@ -258,7 +266,7 @@ ksearchctl unimport-efu 项目清单
 - 停机期间原地修改文件内容不会改变父目录 mtime，目录对账发现不了；运行期间由 inotify 的 CLOSE_WRITE/ATTRIB 覆盖；
 - 覆盖层不落盘，异常退出后靠“快照 + 启动对账”恢复；
 - watch 添加失败只记日志，不会在之后的 REINDEX 中自动补挂；
-- 内容搜索只解析配置的 `[content]` 目录和已支持类型（见支持矩阵）；旧版 Office/WPS 和 OCR 不支持；`content:` 过滤会扫描文件名索引候选并查内容命中集合；复杂查询一次性扫描，没有并行化；
+- 内容搜索只解析配置的 `[content]` 目录和已支持类型（见支持矩阵）；旧版 Office/WPS 和 OCR 不支持；`content:` 正向过滤命中时优先使用内容倒排候选路径再补齐文件元数据，含 OR/NOT 的复杂表达式回退完整扫描；文件名复杂查询仍是一次性扫描；修改根目录/exclude/data_dir 仍需重启守护进程；
 - 目录大小/修改时间未存储，界面显示为“目录”和“-”；基础快照导出的目录没有时间字段；
 - 内容索引为单解析 worker（串行解析），超大文档只索引前 512 KiB/100,000 个 token；解析失败记录需文件变化或删除内容索引后才会重试；
 - HTTP 只读，不提供修改类操作；没有 HTTPS/TLS，非回环绑定必须自行确认网络边界；保存的搜索不自动同步（同一用户同一机器共享文件）；
@@ -267,13 +275,13 @@ ksearchctl unimport-efu 项目清单
 
 ## 协议和客户端
 
-Unix socket 行协议（`protocol=1`，`ksearchd` 0.9.0）：
+Unix socket 行协议（`protocol=1`，`ksearchd` 0.10.0）：
 
 - `QUERY <mode> <limit> <threads> <hex-pattern>`：旧的文件名快速查询（文件结果，保留兼容）；
 - `SEARCH <limit> <threads> <hex-query>`：新查询语法，返回 `HIT <file|dir> <size> <mtime_ns> <b|d|e> <hex-path>`（`b` 基础、`d` 增量、`e` 导入列表）；
 - `STATUS`：key=value 行，阶段 3 新增 `paused`、`reconcile_count`、`protocol`、`daemon_version`、`http_*`、`list_count`、`list[i].*`；
 - `PAUSE`、`RESUME`、`REFRESH`、`REINDEX`、`VERSION`、`PING`、`SHUTDOWN`；
-- `CONTENT <limit> <hex-query>`（`OK <n>` + `CHIT <size> <mtime_ns> <ext> <truncated 0|1> <score> <hex-path> <hex-snippet>` + `END`）、`CONTENT_STATUS`、`CONTENT_REINDEX`、`CONTENT_RESET`、`PREVIEW <hex-path>`；
+- `CONTENT <limit> <hex-query>`（`OK <n>` + `CHIT <size> <mtime_ns> <ext> <truncated 0|1> <score> <hex-path> <hex-snippet>` + `END`）、`CONTENT_STATUS`、`CONTENT_REINDEX`、`CONTENT_RETRY <hex-path>`、`CONTENT_RESET`、`PREVIEW <hex-path> [<hex-query>]`、`RELOAD`（热重载 [content] 配置）；
 - `LISTS`、`IMPORT <hex-name> <hex-path>`、`UNIMPORT <hex-name>`、`EXPORT`（`OK <n>` + `ENTRY <file|dir> <size> <mtime_ns> <created_ns> <attrs> <hex-path>` + `END`）。
 
 socket 权限 0600；路径和查询文本用十六进制编码。
@@ -298,6 +306,7 @@ bash tests/multiroot_config_linux.sh      # 配置文件、多根目录、exclud
 bash tests/phase3_api_linux.sh            # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
 bash tests/phase4_content_linux.sh        # 内容扫描/解析、短语检索、content:、worker 隔离、配额
 bash tests/phase5_fault_drill_linux.sh    # doctor、content-reset、损坏索引/快照、kill -9 恢复
+bash tests/phase6_second_tier_linux.sh    # 并行 worker、单字/通配符/正则/近邻、content-retry、热重载
 ```
 
 阶段 5 压测/浸泡脚本在仓库 `scripts/phase5/stress_test.py`，用法见 `scripts/phase5/README.md`。

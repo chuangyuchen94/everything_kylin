@@ -698,6 +698,19 @@ void MainWindow::showConfigWizard()
     if (wizard.exec() != QDialog::Accepted || !wizard.wasSaved()) {
         return;
     }
+    if (m_client->canConnect()) {
+        QString reloadError;
+        if (m_client->reloadConfig(&reloadError)) {
+            QMessageBox::information(
+                this,
+                QStringLiteral("配置已保存"),
+                QStringLiteral("配置已保存并热重载生效。\n%1").arg(path));
+            if (!effectiveQuery().isEmpty()) {
+                requestQuery();
+            }
+            return;
+        }
+    }
     const QString savedMessage = QStringLiteral("配置已保存到：\n%1\n\n重启守护进程后生效。").arg(path);
     if (!m_startup.autoLaunchDaemon) {
         QMessageBox::information(this, QStringLiteral("配置向导"),

@@ -689,6 +689,19 @@ impl Engine {
             None => HashMap::new(),
         };
         let has_content = prepared.has_content();
+        if content.is_some() {
+            if let Some(required) = query::required_content_query(prepared.expr()) {
+                if let Some(candidates) = content_sets.get(required) {
+                    let file_hits = self.search_content_candidates(
+                        &prepared,
+                        candidates,
+                        &content_sets,
+                        cap,
+                    );
+                    return Ok(finalize_hits(file_hits, Vec::new(), limit, sort, descending));
+                }
+            }
+        }
         let (file_hits, dir_hits) = match query::simple_literal(prepared.expr()) {
             Some(literal) if !has_content => self.search_simple_hits(literal, cap, threads),
             _ => self.search_scan_hits(&prepared, cap, &content_sets),
@@ -811,6 +824,74 @@ impl Engine {
         }
 
         (file_hits, dir_hits)
+    }
+
+    fn search_content_candidates(
+        &self,
+        prepared: &query::PreparedQuery,
+        candidates: &HashSet<Vec<u8>>,
+        content_sets: &HashMap<String, HashSet<Vec<u8>>>,
+        limit: usize,
+    ) -> Vec<QueryHit> {
+        let mut hits = Vec::new();
+        if limit == 0 {
+            return hits;
+        }
+        for path in candidates {
+            if hits.len() >= limit {
+                break;
+            }
+            if self.overlay.shadows(path) {
+                continue;
+            }
+            let mut relative_opt: Option<Vec<u8>> = None;
+            for root in &self.roots {
+                if let Some(relative) = relative_to_root(&root.root_bytes, path) {
+                    if !relative.is_empty() {
+                        relative_opt = Some(relative);
+                        break;
+                    }
+                }
+            }
+            let relative = match relative_opt {
+                Some(value) => value,
+                None => continue,
+            };
+            let meta = match stat_regular_file(&bytes_to_path(path)) {
+                Some(value) => value,
+                None => continue,
+            };
+            let name = file_name_component(path);
+            let parent: &[u8] = match relative.iter().rposition(|byte| *byte == b'/') {
+                Some(0) => b"",
+                Some(position) => &relative[..position],
+                None => b"",
+            };
+            let matcher = |query_text: &str| {
+                content_sets
+                    .get(query_text)
+                    .map(|set| set.contains(path))
+                    .unwrap_or(false)
+            };
+            if prepared.evaluate_with_content(
+                name,
+                parent,
+                false,
+                meta.size,
+                meta.mtime_ns,
+                &matcher,
+            ) {
+                hits.push(QueryHit {
+                    path: path.clone(),
+                    size: meta.size,
+                    mtime_ns: meta.mtime_ns,
+                    from_delta: self.overlay.entries.contains_key(path),
+                    from_list: false,
+                    is_dir: false,
+                });
+            }
+        }
+        hits
     }
 
     fn search_scan_hits(
@@ -1356,9 +1437,27 @@ pub struct Shared {
     pub http_bind: Option<String>,
     pub http_token_required: bool,
     pub http_allow_remote: bool,
-    pub content: Option<Arc<ContentService>>,
+    pub content: RwLock<Option<Arc<ContentService>>>,
+    pub config_path: Option<PathBuf>,
     pub socket_path: PathBuf,
     pub started: Instant,
+}
+
+impl Shared {
+    pub fn content_service(&self) -> Option<Arc<ContentService>> {
+        self.content
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn replace_content(&self, service: Option<Arc<ContentService>>) {
+        let mut guard = self
+            .content
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = service;
+    }
 }
 
 fn build_root_base(

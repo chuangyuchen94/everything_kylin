@@ -62,7 +62,7 @@ extern "C" {
 }
 
 fn notify_content_changes(shared: &Arc<Shared>, ops: &[Op]) {
-    if let Some(content) = &shared.content {
+    if let Some(content) = shared.content_service() {
         let mut hit = false;
         for op in ops {
             let path = match op {

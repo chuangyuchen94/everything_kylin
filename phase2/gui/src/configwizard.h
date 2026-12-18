@@ -23,6 +23,9 @@ struct AppConfig {
     int parseTimeoutSecs = 10;
     int scanIntervalSecs = 60;
     int workerMemoryMb = 256;
+    int workers = 2;
+    int workerNice = 10;
+    int throttleMs = 0;
     bool existed = false;
 };
 
@@ -74,6 +77,9 @@ private:
     QSpinBox *m_timeoutSecs = nullptr;
     QSpinBox *m_scanIntervalSecs = nullptr;
     QSpinBox *m_workerMemoryMb = nullptr;
+    QSpinBox *m_workers = nullptr;
+    QSpinBox *m_workerNice = nullptr;
+    QSpinBox *m_throttleMs = nullptr;
 
     QLabel *m_hint = nullptr;
 };
@@ -128,4 +134,7 @@ private:
     QSpinBox *m_timeoutSecs = nullptr;
     QSpinBox *m_scanIntervalSecs = nullptr;
     QSpinBox *m_workerMemoryMb = nullptr;
+    QSpinBox *m_workers = nullptr;
+    QSpinBox *m_workerNice = nullptr;
+    QSpinBox *m_throttleMs = nullptr;
 };

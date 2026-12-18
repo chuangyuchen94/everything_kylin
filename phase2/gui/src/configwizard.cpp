@@ -405,6 +405,24 @@ bool loadAppConfig(const QString &path, AppConfig *config)
                 if (ok && parsed >= 32) {
                     config->workerMemoryMb = parsed;
                 }
+            } else if (key == QStringLiteral("workers")) {
+                bool ok = false;
+                const int parsed = value.toInt(&ok);
+                if (ok && parsed >= 1 && parsed <= 16) {
+                    config->workers = parsed;
+                }
+            } else if (key == QStringLiteral("worker_nice")) {
+                bool ok = false;
+                const int parsed = value.toInt(&ok);
+                if (ok && parsed >= 0 && parsed <= 19) {
+                    config->workerNice = parsed;
+                }
+            } else if (key == QStringLiteral("throttle_ms")) {
+                bool ok = false;
+                const int parsed = value.toInt(&ok);
+                if (ok && parsed >= 0) {
+                    config->throttleMs = parsed;
+                }
             }
         }
     }
@@ -437,6 +455,9 @@ bool saveAppConfig(const QString &path, const AppConfig &config, QString *error)
     text += QStringLiteral("parse_timeout_secs = %1\n").arg(config.parseTimeoutSecs);
     text += QStringLiteral("scan_interval_secs = %1\n").arg(config.scanIntervalSecs);
     text += QStringLiteral("worker_memory_mb = %1\n").arg(config.workerMemoryMb);
+    text += QStringLiteral("workers = %1\n").arg(config.workers);
+    text += QStringLiteral("worker_nice = %1\n").arg(config.workerNice);
+    text += QStringLiteral("throttle_ms = %1\n").arg(config.throttleMs);
     text += QStringLiteral("types = %1\n").arg(types.join(QLatin1Char(',')));
     for (const QString &dir : config.contentDirs) {
         text += QStringLiteral("dir = %1\n").arg(dir);
@@ -566,6 +587,19 @@ ConfigWizard::ConfigWizard(const QString &configPath, QWidget *parent)
     m_workerMemoryMb->setSuffix(QStringLiteral(" MiB"));
     m_workerMemoryMb->setValue(256);
     form->addRow(QStringLiteral("解析进程内存上限"), m_workerMemoryMb);
+    m_workers = new QSpinBox(quotaBox);
+    m_workers->setRange(1, 16);
+    m_workers->setValue(2);
+    form->addRow(QStringLiteral("解析并发数"), m_workers);
+    m_workerNice = new QSpinBox(quotaBox);
+    m_workerNice->setRange(0, 19);
+    m_workerNice->setValue(10);
+    form->addRow(QStringLiteral("解析进程 nice（0-19）"), m_workerNice);
+    m_throttleMs = new QSpinBox(quotaBox);
+    m_throttleMs->setRange(0, 60000);
+    m_throttleMs->setSuffix(QStringLiteral(" ms"));
+    m_throttleMs->setValue(0);
+    form->addRow(QStringLiteral("文件间限速间隔"), m_throttleMs);
     contentOuter->addWidget(quotaBox);
     outer->addWidget(contentBox, 1);
 
@@ -622,6 +656,9 @@ void ConfigWizard::loadExisting()
     m_timeoutSecs->setValue(qBound(1, config.parseTimeoutSecs, 600));
     m_scanIntervalSecs->setValue(qBound(0, config.scanIntervalSecs, 86400));
     m_workerMemoryMb->setValue(qBound(32, config.workerMemoryMb, 8192));
+    m_workers->setValue(qBound(1, config.workers, 16));
+    m_workerNice->setValue(qBound(0, config.workerNice, 19));
+    m_throttleMs->setValue(qBound(0, config.throttleMs, 60000));
 
     const bool useAllTypes = config.types.isEmpty();
     for (int i = 0; i < m_typesList->count(); ++i) {
@@ -809,6 +846,9 @@ void ConfigWizard::saveConfig()
     config.parseTimeoutSecs = m_timeoutSecs->value();
     config.scanIntervalSecs = m_scanIntervalSecs->value();
     config.workerMemoryMb = m_workerMemoryMb->value();
+    config.workers = m_workers->value();
+    config.workerNice = m_workerNice->value();
+    config.throttleMs = m_throttleMs->value();
 
     if (!saveAppConfig(m_configPath, config, &error)) {
         QMessageBox::warning(this, QStringLiteral("保存配置"), error);
@@ -962,6 +1002,19 @@ SetupWizard::SetupWizard(const QString &configPath, QWidget *parent)
     m_workerMemoryMb->setSuffix(QStringLiteral(" MiB"));
     m_workerMemoryMb->setValue(256);
     form->addRow(QStringLiteral("解析进程内存上限"), m_workerMemoryMb);
+    m_workers = new QSpinBox(quotaBox);
+    m_workers->setRange(1, 16);
+    m_workers->setValue(2);
+    form->addRow(QStringLiteral("解析并发数"), m_workers);
+    m_workerNice = new QSpinBox(quotaBox);
+    m_workerNice->setRange(0, 19);
+    m_workerNice->setValue(10);
+    form->addRow(QStringLiteral("解析进程 nice（0-19）"), m_workerNice);
+    m_throttleMs = new QSpinBox(quotaBox);
+    m_throttleMs->setRange(0, 60000);
+    m_throttleMs->setSuffix(QStringLiteral(" ms"));
+    m_throttleMs->setValue(0);
+    form->addRow(QStringLiteral("文件间限速间隔"), m_throttleMs);
     finishLayout->addWidget(quotaBox);
 
     auto *optionsBox = new QGroupBox(QStringLiteral("附加选项"), finishPage);
@@ -1022,6 +1075,9 @@ void SetupWizard::fillWidgets(const AppConfig &config)
     m_timeoutSecs->setValue(qBound(1, config.parseTimeoutSecs, 600));
     m_scanIntervalSecs->setValue(qBound(0, config.scanIntervalSecs, 86400));
     m_workerMemoryMb->setValue(qBound(32, config.workerMemoryMb, 8192));
+    m_workers->setValue(qBound(1, config.workers, 16));
+    m_workerNice->setValue(qBound(0, config.workerNice, 19));
+    m_throttleMs->setValue(qBound(0, config.throttleMs, 60000));
     const bool useAllTypes = config.types.isEmpty();
     for (int i = 0; i < m_typesList->count(); ++i) {
         QListWidgetItem *item = m_typesList->item(i);
@@ -1221,6 +1277,9 @@ void SetupWizard::buildConfig(AppConfig *config) const
     config->parseTimeoutSecs = m_timeoutSecs->value();
     config->scanIntervalSecs = m_scanIntervalSecs->value();
     config->workerMemoryMb = m_workerMemoryMb->value();
+    config->workers = m_workers->value();
+    config->workerNice = m_workerNice->value();
+    config->throttleMs = m_throttleMs->value();
 }
 
 void SetupWizard::initializePage(int id)

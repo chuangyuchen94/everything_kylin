@@ -188,6 +188,14 @@ fn is_block_tag(name: &str) -> bool {
 
 /// 去掉 HTML / XML 标签并解码常见实体；跳过 script/style/注释，CDATA 保留内容。
 pub fn strip_markup(input: &str) -> String {
+    strip_markup_impl(input, None)
+}
+
+fn strip_markup_skipping(input: &str, skip_tag: &str) -> String {
+    strip_markup_impl(input, Some(skip_tag))
+}
+
+fn strip_markup_impl(input: &str, extra_skip: Option<&str>) -> String {
     let bytes = input.as_bytes();
     let length = bytes.len();
     let mut out = String::new();
@@ -252,7 +260,11 @@ pub fn strip_markup(input: &str) -> String {
             .take_while(|ch| !ch.is_whitespace() && *ch != '/' && *ch != '>')
             .collect::<String>()
             .to_ascii_lowercase();
-        if !closing && (name == "script" || name == "style") {
+        let should_skip = !closing
+            && (name == "script"
+                || name == "style"
+                || extra_skip.map_or(false, |tag| name == tag));
+        if should_skip {
             let needle = format!("</{}", name);
             let lower_rest = input[scan + 1..].to_ascii_lowercase();
             if let Some(relative) = lower_rest.find(&needle) {
@@ -381,7 +393,12 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String, String> {
         found = true;
         if let Some(entry) = read_zip_entry(&mut archive, &name)? {
             let text = decode_text(&entry);
-            push_part(&mut out, &strip_markup(&text));
+            let stripped = if lower == "xl/sharedstrings.xml" {
+                strip_markup(&text)
+            } else {
+                strip_markup_skipping(&text, "f")
+            };
+            push_part(&mut out, &stripped);
         }
         if out.len() >= MAX_EXTRACTED_BYTES {
             break;
@@ -445,8 +462,20 @@ pub fn extract_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
         "xlsx" => extract_xlsx(bytes)?,
         "pptx" => extract_pptx(bytes)?,
         "odt" | "ods" | "odp" => extract_odf(bytes)?,
-        "pdf" => pdf_extract::extract_text_from_mem(bytes)
-            .map_err(|error| format!("PDF 解析失败: {}", error))?,
+        "pdf" => match pdf_extract::extract_text_from_mem(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let raw = error.to_string();
+                let lower = raw.to_lowercase();
+                if lower.contains("encrypt") || lower.contains("password") {
+                    return Err("PDF 已加密，未索引（请先解密或另存后再索引）".to_string());
+                }
+                if lower.contains("header") || lower.contains("parse input") {
+                    return Err(format!("PDF 解析失败（不是有效 PDF 或文件损坏）: {}", raw));
+                }
+                return Err(format!("PDF 解析失败: {}", raw));
+            }
+        },
         other => return Err(format!("不支持的内容类型: {}", other)),
     };
     let mut result = text;
@@ -544,6 +573,13 @@ mod tests {
         let text = extract_bytes(&xlsx, "xlsx").unwrap();
         assert!(text.contains("季度收入"));
         assert!(text.contains("12345"));
+        let xlsx_formula = make_zip(&[(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c><f>SUM(A1:A2)</f><v>42</v></c></row></sheetData></worksheet>",
+        )]);
+        let formula_text = extract_bytes(&xlsx_formula, "xlsx").unwrap();
+        assert!(formula_text.contains("42"));
+        assert!(!formula_text.contains("SUM"));
 
         let pptx = make_zip(&[(
             "ppt/slides/slide1.xml",

@@ -10,6 +10,14 @@
 
 详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`。
 
+## 第二梯队内容搜索增强（0.10.0）
+
+- **并行解析与限速**：`[content]` 新增 `workers`（默认 2）、`worker_nice`（默认 10，Linux `setpriority` 降低 CPU 优先级）、`throttle_ms`（文件间限速）；扫描任务按 worker 池并行解析，空闲时保留 worker 进程，崩溃自动重启并重试当前文件一次。
+- **内容索引启动优化**：内容索引格式升到 v2，直接持久化紧凑 postings 和中文单字倒排，启动时不再从归一化文本重建倒排；v1 旧内容索引会记录日志并自动重建。
+- **查询语义扩展**：中文单字走单字倒排；`content` 支持通配符 `*`/`?`、正则 `re:<正则>`/`regex:<正则>`、近邻 `"词1 词2"~N`；主搜索 `content:` 正向过滤优先用内容倒排候选路径再补齐文件元数据（含 OR/NOT 时回退完整扫描）。
+- **热重载**：`ksearchctl reload` / 协议 `RELOAD` 重读配置文件，仅内容配置变化（目录/类型/配额/并发/超时/限速等）时原地替换内容服务并重扫；根目录/exclude/data_dir 变化明确报错并需要重启。GUI 配置向导保存后优先尝试热重载，失败再询问重启。
+- **解析与重试**：XLSX 跳过公式 `<f>` 文本；PDF 加密/非法文件给出更明确失败原因；`ksearchctl content-retry <文件>` 可只重试单个文件，无需全量重扫。
+
 ## 第一梯队体验增强（0.8.0）
 
 - **内容命中摘要与高亮**：预览面板向守护进程发送当前查询（`PREVIEW <path> <query>`），返回 `content:` 关键词附近的摘要并以黄色高亮命中项；未命中/未索引时回退到文件属性与提示。
@@ -116,6 +124,7 @@ bash tests/multiroot_config_linux.sh
 bash tests/phase3_api_linux.sh   # JSON 契约、HTTP、暂停/刷新、EFU、保存搜索、roots
 bash tests/phase4_content_linux.sh  # 内容解析、短语检索、content:、worker 隔离、配额、事件增量
 bash tests/phase5_fault_drill_linux.sh  # doctor、content-reset、损坏索引/快照、kill -9 恢复
+bash tests/phase6_second_tier_linux.sh  # 并行 worker、单字/通配符/正则/近邻、content-retry、热重载
 
 # 界面测试（需要 DISPLAY，或 xvfb-run，或 QT offscreen 插件）
 bash tests/smoke_gui_linux.sh
@@ -143,7 +152,7 @@ kylin-search-p5/
 ├── ksearchd / ksearchctl / ksearchgui
 ├── README.md
 ├── docs/{ksearchd.md, ksearchgui.md}
-├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
+├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, phase6_second_tier_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh}
 ├── scripts/phase5/{stress_test.py, README.md}   # 压测/浸泡脚本
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
