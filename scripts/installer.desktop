@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Install Kylin File Search
+Name[zh_CN]=安装麒麟文件搜索
+GenericName=User Installer
+GenericName[zh_CN]=用户级安装程序
+Comment=Install or upgrade Kylin File Search for the current user (no root required)
+Comment[zh_CN]=为当前用户安装或升级麒麟文件搜索（无需 root）
+Exec=bash -c "p=\"\${1#file://}\"; cd \"\$(dirname \"\$p\")\" && exec bash ./install.sh" dummy %k
+Icon=system-search
+Terminal=true
+Categories=Utility;
+StartupNotify=false

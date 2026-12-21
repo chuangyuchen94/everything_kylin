@@ -7,7 +7,7 @@
 <body>
 <a name="top"></a>
 <h1>麒麟文件搜索 使用手册</h1>
-<p style="color:#666">适用于银河麒麟桌面 V10 2503（UKUI / X11，x86_64）· 版本 0.11.0</p>
+<p style="color:#666">适用于银河麒麟桌面 V10 2503（UKUI / X11，x86_64）· 版本 0.12.0</p>
 
 <h2>目录</h2>
 <ul>
@@ -26,9 +26,14 @@
 <a name="quickstart"></a>
 <h2>1. 快速开始</h2>
 <ol>
-<li>解压程序包到用户目录（例如 <code>~/apps/kylin-search</code>），不需要 root。</li>
-<li>在包目录运行 <code>bash setup.sh</code>，按首次配置向导选择索引目录、是否启用内容搜索以及配额；向导可同时创建应用菜单入口和开机自启。</li>
-<li>从应用菜单“麒麟文件搜索”或运行 <code>~/apps/kylin-search/ksearchgui</code> 启动界面。</li>
+<li>解压程序包到任意用户目录（例如“下载”），不需要 root。</li>
+<li>安装（任选其一）：
+  <ul>
+  <li>终端：进入解压目录运行 <code>./install.sh</code>（或 <code>bash install.sh</code>）；</li>
+  <li>图形：双击包根目录的“安装麒麟文件搜索.desktop”；若桌面提示启动器不受信任，按提示允许运行/信任，或改用终端命令。</li>
+  </ul>
+  安装会把程序复制到 <code>~/.local/opt/kylin-search</code>，创建应用菜单入口和 <code>~/.local/bin</code> 下的 <code>kylin-search</code>、<code>ksearchctl</code>、<code>ksearchd</code> 命令，然后打开首次配置向导选择索引目录、内容搜索和配额。</li>
+<li>从应用菜单“麒麟文件搜索”或终端运行 <code>kylin-search</code> 启动界面。</li>
 <li>在搜索框输入关键字，例如 <code>报告</code>、<code>ext:pdf 报告</code>、<code>type:dir 项目</code>、<code>content:预算</code>。</li>
 <li>双击打开文件；右键可以打开所在文件夹、复制路径、查看属性、移到回收站或永久删除。</li>
 </ol>
@@ -38,31 +43,34 @@
 <h2>2. 安装、升级与卸载</h2>
 <h3>首次安装</h3>
 <pre>cd 解压后的程序包目录
-bash setup.sh</pre>
+./install.sh</pre>
+<p>也可以双击包根目录的 <code>安装麒麟文件搜索.desktop</code>：图形安装入口会打开终端执行同一安装脚本，复制完成后弹出首次配置向导。若 UKUI/Peony 提示启动器不受信任，请选择允许运行/信任，或直接用上面的终端命令。</p>
 <ul>
-<li><code>setup.sh</code> 会把程序复制到 <code>~/apps/kylin-search</code>（可用 <code>--target</code> 指定其他目录），然后打开首次配置向导；</li>
-<li>只想复制文件、不打开界面：<code>bash setup.sh --no-launch</code>；</li>
-<li>程序只写入当前用户目录（<code>~</code>），不修改系统目录，不需要 root。</li>
+<li>新安装默认目录为 <code>~/.local/opt/kylin-search</code>，可用 <code>./install.sh --target &lt;目录&gt;</code> 指定其他目录；</li>
+<li>自动创建/刷新应用菜单入口“麒麟文件搜索”、图标，以及 <code>~/.local/bin</code> 下的 <code>kylin-search</code>（界面）、<code>ksearchctl</code>（命令行）、<code>ksearchd</code>（守护进程）符号链接；如果 <code>~/.local/bin</code> 不在 PATH，脚本会提示把 <code>export PATH="$HOME/.local/bin:$PATH"</code> 加入 <code>~/.bashrc</code>；</li>
+<li>只安装不启动界面：<code>./install.sh --no-launch</code>；同时不创建应用菜单入口可加 <code>--no-menu</code>；</li>
+<li>查看安装状态：<code>./install.sh --status</code>（只读，不创建目录）；</li>
+<li>程序只写入当前用户目录（<code>~/.local/opt</code>、<code>~/.local/bin</code>、<code>~/.local/share</code>、<code>~/.config</code>），不修改系统目录，不需要 root。</li>
 </ul>
 <h3>日常升级</h3>
-<p>解压新版本包后，直接运行或双击新包根目录的 <code>setup.sh</code>：</p>
-<pre>bash setup.sh</pre>
+<p>解压新版本包后，运行新包根目录的 <code>./install.sh</code>（或双击 <code>安装麒麟文件搜索.desktop</code>）：</p>
 <ul>
-<li>自动从应用菜单入口或默认目录检测已有安装；</li>
-<li>停止旧守护进程和界面，将旧程序目录备份为 <code>&lt;安装目录&gt;.bak</code>（默认 <code>~/apps/kylin-search.bak</code>）；</li>
+<li>自动从应用菜单入口、<code>~/.local/bin</code> 命令链接或旧版默认目录 <code>~/apps/kylin-search</code> 检测已有安装（旧版安装保持原目录原地升级）；</li>
+<li>停止旧守护进程和界面，将旧程序目录备份为 <code>&lt;安装目录&gt;.bak</code>（新安装默认 <code>~/.local/opt/kylin-search.bak</code>）；</li>
 <li>替换新程序版本，保留 <code>~/.config/kylin-search</code> 与 <code>~/.local/share/kylin-search</code> 中的配置、历史、保存的搜索和索引；</li>
 <li>已有配置时直接启动新界面；需要重新打开配置向导可加 <code>--setup</code>。</li>
 </ul>
 <p>如果升级后需要回退：</p>
-<pre>bash setup.sh --rollback</pre>
+<pre>~/.local/opt/kylin-search/install.sh --rollback
+# 或在新解压包目录：
+./install.sh --rollback</pre>
 <p>回滚会把 <code>.bak</code> 换回，并把当前版本留作新的备份。</p>
 <h3>卸载</h3>
-<ol>
-<li>界面菜单取消“开机自动启动”，托盘右键退出界面；</li>
-<li>停止守护进程：<code>~/apps/kylin-search/ksearchctl shutdown</code>；</li>
-<li>运行 <code>bash scripts/install_app_entry.sh --uninstall</code> 移除应用菜单入口和图标；</li>
-<li>删除 <code>~/apps/kylin-search</code>、<code>~/.config/kylin-search</code>、<code>~/.local/share/kylin-search</code>（删除前确认不再需要配置、历史和索引）。</li>
-</ol>
+<pre>~/.local/opt/kylin-search/install.sh --uninstall
+# 同时清理默认配置、历史和索引（不可恢复）：
+~/.local/opt/kylin-search/install.sh --purge
+# 也可以在解压包目录执行：./install.sh --uninstall [--purge]</pre>
+<p>卸载会停止守护进程和界面，移除程序目录、旧版本备份、应用菜单入口/图标、用户级开机自启，以及指向该安装目录的 <code>~/.local/bin</code> 命令链接。默认保留 <code>~/.config/kylin-search</code> 和 <code>~/.local/share/kylin-search</code>；加 <code>--purge</code> 会一并删除默认配置与数据目录（自定义配置的 <code>data_dir</code> 需手工删除）。旧命令 <code>setup.sh</code> 仍作为 <code>install.sh</code> 的兼容别名保留。</p>
 
 <a name="window"></a>
 <h2>3. 界面说明</h2>
@@ -165,6 +173,8 @@ types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf</pre>
 <h2>6. 配置项与数据位置</h2>
 <table border="1" cellspacing="0" cellpadding="4">
 <tr><th>内容</th><th>默认位置</th></tr>
+<tr><td>程序安装目录</td><td><code>~/.local/opt/kylin-search</code>（旧版安装可能在 <code>~/apps/kylin-search</code>）</td></tr>
+<tr><td>命令行入口</td><td><code>~/.local/bin/kylin-search</code>、<code>~/.local/bin/ksearchctl</code>、<code>~/.local/bin/ksearchd</code>（符号链接）</td></tr>
 <tr><td>配置文件</td><td><code>~/.config/kylin-search/config.ini</code>（或在界面/启动时用 <code>--config</code> 指定）</td></tr>
 <tr><td>保存的搜索</td><td><code>~/.config/kylin-search/saved.tsv</code>（CLI 与界面共享）</td></tr>
 <tr><td>最近搜索历史</td><td><code>~/.config/kylin-search/history.tsv</code></td></tr>
@@ -211,6 +221,7 @@ types = txt,md,html,htm,docx,xlsx,pptx,odt,ods,odp,pdf</pre>
 <li><b>搜索历史出现很多前缀</b>：旧版本问题已修复；点击“最近搜索”下方“清空历史”一次，之后仅在回车/停止输入约 1.2 秒后记录。</li>
 <li><b>Ctrl+Alt+F 不生效</b>：仅支持 X11 会话；Wayland 下会自动禁用。</li>
 <li><b>开机自启动失败</b>：检查 <code>~/.config/autostart</code> 是否存在且当前用户可写；新版已自动修复权限并重试，也可在界面重新勾选“开机自动启动”。</li>
+<li><b>双击“安装麒麟文件搜索.desktop”提示不受信任/无法启动</b>：在文件管理器右键该文件选择允许运行/信任，或在属性中勾选“允许作为程序执行”；也可以打开终端进入解压目录运行 <code>./install.sh</code>。</li>
 <li><b>内容索引升级后首次变慢</b>：内容索引 v2 与旧 v1 不兼容，首次启动会记录日志并自动重建一次。</li>
 </ul>
 

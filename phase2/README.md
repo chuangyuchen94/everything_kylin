@@ -10,6 +10,16 @@
 
 详细说明在 `docs/ksearchd.md` 和 `docs/ksearchgui.md`；界面内置使用手册（菜单“帮助 → 使用手册”、托盘“使用手册”或 `F1`），手册原文见 `docs/user-manual.html`（源文件 `phase2/gui/docs/user-manual.html`，通过 Qt 资源内嵌进 `ksearchgui`，离线可用）。
 
+## 用户级安装方式改进（0.12.0）
+
+- **统一安装脚本 `install.sh`**：包根和 `scripts/install.sh` 提供标准用户级安装生命周期，`setup.sh` 保留为兼容别名（转发到 `install.sh`）：
+  - 新安装默认目录改为 `~/.local/opt/kylin-search`；升级自动检测应用菜单入口、`~/.local/bin/kylin-search` 链接和遗留目录 `~/apps/kylin-search`，旧安装保持原目录原地升级；
+  - 安装/升级默认创建或刷新用户应用菜单入口/图标，并在 `~/.local/bin` 创建 `kylin-search`、`ksearchctl`、`ksearchd` 三个命令符号链接；`~/.local/bin` 不在 PATH 时给出提示；`--no-menu` 可跳过菜单入口；
+  - 新增 `--status`（只读状态）、`--uninstall`（移除程序/备份/菜单/链接/用户级自启，保留配置与数据）、`--purge`（额外清理默认配置与数据目录）；保留 `--target`、`--setup`、`--no-launch`、`--rollback`；
+  - `--uninstall`/`--status` 不依赖源包，可在安装目录内直接运行；所有写操作仍限于当前用户目录，不需要 root。
+- **双击图形安装入口**：包根新增可执行 `安装麒麟文件搜索.desktop`（`Terminal=true`），通过 `%k` 定位同目录 `./install.sh`；双击后在终端显示安装进度并弹出首次配置向导。桌面环境若提示启动器不受信任，需允许运行/信任，或改用终端命令 `./install.sh`。
+- **测试与文档**：`setup_install_linux.sh` 扩展覆盖默认安装、`--no-menu`、状态、遗留/桌面入口升级、回滚、安装目录内卸载、purge 和启动器路径解析；使用手册、README 同步更新。
+
 ## 使用手册 / 帮助功能（0.11.0）
 
 - **内置使用手册**：`phase2/gui/docs/user-manual.html` 通过 `resources.qrc` 编译进 `ksearchgui`，不依赖外部文件或浏览器；覆盖快速开始、安装/升级/回滚/卸载、界面说明、查询语法、内容搜索、配置与数据位置、CLI/HTTP 接口、FAQ、隐私边界和快捷键；
@@ -38,7 +48,7 @@
 - **诊断与运维**：`ksearchctl doctor [--json]` 输出索引/内容/快照统计和警告，不输出根目录路径与文件名；`ksearchctl content-reset` 清空内容索引后重扫；正常退出时清理 socket。
 - **内容搜索增强**：内容命中按短语出现次数/词频/长度归一化相关性评分排序（JSON 输出 `score`）；内容目录内的文件变化通过 inotify/对账事件触发约 1 秒内的增量内容重扫，不再只能等 60 秒周期或手动触发。
 - **引导安装与首次配置**：
-  - 程序包根目录新增 `setup.sh`：首次安装复制程序到 `~/apps/kylin-search` 并打开 `ksearchgui --setup` 引导向导；已安装时再次运行 `setup.sh` 会自动检测原安装目录、停止旧守护进程/界面、备份旧版本到 `<目录>.bak` 并原地升级，保留配置/索引/保存的搜索；支持 `--rollback` 回滚、`--setup` 强制重新配置；
+  - 程序包根目录新增安装脚本（0.12.0 起统一为 `install.sh`，`setup.sh` 为兼容别名）：首次安装把程序复制到用户目录并打开 `ksearchgui --setup` 引导向导；已安装时再次运行会自动检测原安装目录、停止旧守护进程/界面、备份旧版本到 `<目录>.bak` 并原地升级，保留配置/索引/保存的搜索；支持 `--rollback` 回滚、`--setup` 强制重新配置；
   - 首次运行且没有配置文件时界面也会自动弹出多页引导向导（欢迎 → 索引根目录 → 内容搜索 → 配额/选项/完成），可勾选安装应用菜单入口和开机自启，完成后自动启动守护进程和主界面；
   - 界面菜单/托盘保留“配置向导…”：可随时编辑索引根目录、启用内容搜索、内容目录、索引类型、单文件大小上限、内容索引配额、解析超时、周期重扫间隔、解析进程内存上限；保存后提示并可在界面自动拉起模式下重启守护进程；
   - `scripts/install_app_entry.sh` + `icons/kylin-search.svg`：安装/卸载当前用户的应用菜单入口和图标（`~/.local/share/applications/kylin-search.desktop`、`~/.local/share/icons/hicolor/scalable/apps/kylin-search.svg`），不写系统目录、不需要 root；
@@ -136,7 +146,7 @@ bash tests/phase6_second_tier_linux.sh  # 并行 worker、单字/通配符/正�
 bash tests/smoke_gui_linux.sh
 bash tests/autostart_launch_linux.sh   # 自启、单实例锁、界面自动拉起、后台查询
 bash tests/install_app_entry_linux.sh  # 应用菜单入口/图标安装与卸载
-bash tests/setup_install_linux.sh      # 引导安装脚本复制与校验
+bash tests/setup_install_linux.sh      # install.sh 安装/状态/升级/回滚/卸载/图形入口
 ```
 
 ## 已知边界
@@ -156,12 +166,15 @@ bash tests/setup_install_linux.sh      # 引导安装脚本复制与校验
 ```
 kylin-search-p5/
 ├── ksearchd / ksearchctl / ksearchgui
+├── install.sh / setup.sh          # 用户级安装/升级/回滚/卸载；setup.sh 为兼容别名
+├── 安装麒麟文件搜索.desktop       # 双击图形安装入口（调用同目录 install.sh）
 ├── README.md
 ├── docs/{ksearchd.md, ksearchgui.md, user-manual.html}
 ├── tests/{smoke_linux.sh, snapshot_reconcile_linux.sh, query_search_linux.sh, multiroot_config_linux.sh, phase3_api_linux.sh, phase4_content_linux.sh, phase5_fault_drill_linux.sh, phase6_second_tier_linux.sh, smoke_gui_linux.sh, autostart_launch_linux.sh, install_app_entry_linux.sh, setup_install_linux.sh}
+├── scripts/{install.sh, setup.sh, installer.desktop, install_app_entry.sh}
 ├── scripts/phase5/{stress_test.py, README.md}   # 压测/浸泡脚本
 └── source/
     ├── phase1/ksearch/    # 守护进程源码、Cargo 工程、测试
     ├── phase2/gui/        # Qt5 界面源码、CMake、Dockerfile、测试
-    └── scripts/phase5/    # 压测/浸泡脚本源码
+    └── scripts/           # 安装脚本与压测脚本源码
 ```
